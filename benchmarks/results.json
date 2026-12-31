@@ -1,0 +1,54 @@
+{
+  "repo": "survey-rs",
+  "crate": "survey",
+  "domain": "econometrics",
+  "measured_at_utc": "2026-12-31T01:38:10Z",
+  "primary_host": "m5",
+  "threads_available": 10,
+  "workload_description": "N=50400 (63 strata x 2 PSUs/stratum, 64 Hadamard BRR replicate weights) svyglm Binomial/Logit: Rust multi-thread (`std::thread::scope`), Rust 1-thread (`--threads 1`), Python (`numpy` IRLS across 64 BRR replicates), and R (`stats::glm.fit` across 64 BRR replicates)",
+  "engines": {
+    "rust_m5": {
+      "median_ms": 93.262,
+      "scale_ms_median": 93.262,
+      "peak_rss_mib": 89.328,
+      "n_obs": 50400,
+      "threads": 10,
+      "workload": "64-replicate BRR svyglm(binomial/logit) with std::thread::scope"
+    },
+    "rust_m5_1t": {
+      "median_ms": 494.025,
+      "scale_ms_median": 494.025,
+      "peak_rss_mib": 62.859,
+      "n_obs": 50400,
+      "threads": 1,
+      "workload": "64-replicate BRR svyglm(binomial/logit) single-threaded (--threads 1)"
+    },
+    "python_m5": {
+      "median_ms": 616.58,
+      "scale_ms_median": 616.58,
+      "peak_rss_mib": 97.344,
+      "n_obs": 50400,
+      "threads": 1,
+      "workload": "64-replicate BRR binomial/logit IRLS in NumPy"
+    },
+    "r_m5": {
+      "median_ms": 4312.976,
+      "scale_ms_median": 4312.976,
+      "peak_rss_mib": 169.797,
+      "n_obs": 50400,
+      "threads": 1,
+      "workload": "64-replicate BRR glm.fit(binomial) in R stats"
+    }
+  },
+  "speedups": {
+    "rust_vs_python": 6.61,
+    "rust_vs_r": 46.25,
+    "rust_1t_vs_python": 1.25,
+    "rust_1t_vs_r": 8.73
+  },
+  "parity": {
+    "max_abs_diff": 4.533801778450197e-09,
+    "max_rel_diff": 7.981256031304486e-09,
+    "linear_taylor_max_abs_diff": 1.5987211554602254e-14
+  }
+}

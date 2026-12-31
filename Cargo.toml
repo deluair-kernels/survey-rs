@@ -1,0 +1,18 @@
+[workspace]
+members = ["crates/survey-core", "crates/survey-cli"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Md Deluair Hossen"]
+description = "General-purpose complex multistage survey inference engine (Lumley 2004/2010): Taylor multistage PSU/FPC, replicate weights, calibration, svymean/svytotal/svyratio/svyquantile, svyglm, svyolr, and svycoxph in Pure Base Rust"
+readme = "README.md"
+keywords = ["survey", "econometrics", "biostatistics", "calibration", "replicate-weights"]
+categories = ["science", "mathematics", "algorithms"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
