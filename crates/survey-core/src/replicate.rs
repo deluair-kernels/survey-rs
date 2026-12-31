@@ -3,7 +3,7 @@
 
 use crate::design::SurveyDesign;
 use crate::error::{Result, SurveyError};
-use crate::math::{hadamard_matrix, Xoshiro256PlusPlus};
+use crate::math::{hadamard_matrix, SplitMix64, Xoshiro256PlusPlus};
 use std::collections::BTreeMap;
 
 /// Replicate-weight generation method.
@@ -29,19 +29,88 @@ pub enum ReplicateMethod {
     },
 }
 
-/// Internal compact representation of replicate weights: either streaming PSU-level
-/// multipliers (tiny memory footprint `O(n_psu * R)` or `O(n_psu)`) or explicit `N x R` columns.
+#[derive(Debug, Clone)]
+struct BootstrapStage {
+    ids: Vec<usize>,
+    groups: Vec<(Vec<usize>, f64)>,
+    units: usize,
+}
+
+impl BootstrapStage {
+    fn compile(d: &SurveyDesign) -> Result<Vec<Self>> {
+        let mut prior = vec![1.; d.len()];
+        let mut stages = Vec::new();
+        for stage in 0..d.stages().len() {
+            if prior.iter().all(|&p| p == 0.) {
+                break;
+            }
+            let (h, ids, f, units) = d.stage_indices(stage);
+            let mut groups = vec![(Vec::new(), 0.); f.len()];
+            let mut seen = vec![false; units];
+            for (i, &id) in ids.iter().enumerate() {
+                let sid = h[i];
+                if !seen[id] {
+                    seen[id] = true;
+                    groups[sid].0.push(id);
+                    // Beaumont-Emond correction for the product of all prior
+                    // conditional sampling fractions (svrep make_rwyb_bootstrap_weights).
+                    groups[sid].1 = ((1. - f[sid]) * prior[i] / (2. - prior[i])).sqrt();
+                }
+                prior[i] *= f[sid];
+            }
+            for (sid, (members, root)) in groups.iter().enumerate() {
+                if members.len() == 1 && *root > 0. {
+                    return Err(SurveyError::InvalidDesign(format!(
+                        "bootstrap singleton in stage {}, stratum {sid}",
+                        stage + 1
+                    )));
+                }
+            }
+            stages.push(Self {
+                ids: ids.to_vec(),
+                groups,
+                units,
+            });
+        }
+        Ok(stages)
+    }
+
+    fn apply(&self, rng: &mut Xoshiro256PlusPlus, buf: &mut Vec<f64>, dst: &mut [f64]) {
+        buf.resize(self.units, 0.);
+        for (members, root) in &self.groups {
+            let n = members.len();
+            for &id in members {
+                buf[id] = 1. - root;
+            }
+            if *root == 0. {
+                continue;
+            }
+            let step = root * n as f64 / (n - 1) as f64;
+            for _ in 1..n {
+                buf[members[rng.gen_range(n)]] += step;
+            }
+        }
+        for (v, &id) in dst.iter_mut().zip(&self.ids) {
+            *v *= buf[id];
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum ReplicateStorage {
-    /// PSU-level multiplier table: `n_psu` entries per replicate (or computed via JKn/Bootstrap).
-    PsuMultipliers {
-        /// Stage-1 PSU index for each observation `0..n`.
+    Bootstrap {
+        stages: Vec<BootstrapStage>,
+        seeds: Vec<u64>,
+    },
+    Jackknife {
         obs_to_psu: Vec<usize>,
-        /// Number of PSUs.
+        group: Vec<usize>,
+        sizes: Vec<usize>,
+        deleted: Vec<usize>,
+    },
+    PsuMultipliers {
+        obs_to_psu: Vec<usize>,
         n_psu: usize,
-        /// Column-major `R x n_psu` multipliers (or generated on the fly if `Bootstrap` seed?).
-        /// Wait: storing `n_psu` multipliers per replicate takes only `8 * n_psu * R` bytes
-        /// (e.g., 1,000 PSUs * 80 reps = 640 KB even for N = 3,300,000 rows!).
         psu_mults: Vec<f64>,
     },
     /// Explicit user-supplied replicate weights stored column-major (`R` columns of length `n`).
@@ -82,30 +151,18 @@ impl ReplicateDesign {
         let s1_clusters = design.stage1_cluster_ids();
         let s1_fpc = design.stage1_fpc();
 
-        // Build canonical PSU ordering grouped by stratum:
-        // strata_psus[sid] = list of canonical PSU ids in stratum `sid`
-        let mut psu_map: BTreeMap<(usize, usize), usize> = BTreeMap::new();
-        let mut obs_to_psu = vec![0usize; n];
+        // Compiled cluster IDs already encode nesting, in encounter order.
+        let n_psu = design.n_psus_stage1();
+        let obs_to_psu = s1_clusters.to_vec();
         let mut strata_psus: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        let mut next_psu = 0usize;
-
+        let mut seen = vec![false; n_psu];
         for i in 0..n {
-            let sid = s1_strata[i];
-            let cid = s1_clusters[i];
-            let psu_id = match psu_map.get(&(sid, cid)) {
-                Some(&id) => id,
-                None => {
-                    let id = next_psu;
-                    next_psu += 1;
-                    psu_map.insert((sid, cid), id);
-                    strata_psus.entry(sid).or_default().push(id);
-                    id
-                }
-            };
-            obs_to_psu[i] = psu_id;
+            let id = obs_to_psu[i];
+            if !seen[id] {
+                seen[id] = true;
+                strata_psus.entry(s1_strata[i]).or_default().push(id);
+            }
         }
-        let n_psu = next_psu;
-
         match method {
             ReplicateMethod::Brr | ReplicateMethod::FayBrr { .. } => {
                 let rho = match method {
@@ -124,22 +181,15 @@ impl ReplicateDesign {
                         "BRR requires at least 1 stratum".to_string(),
                     ));
                 }
-                // Group PSUs inside each stratum into 2 half-samples (exact when n_h == 2).
-                let mut pairs: Vec<(Vec<usize>, Vec<usize>)> =
-                    Vec::with_capacity(strata_psus.len());
+                let mut pairs = Vec::with_capacity(strata_psus.len());
                 for (&sid, psus) in &strata_psus {
-                    if psus.len() < 2 {
-                        if s1_fpc[sid] >= 1.0 - 1e-12 {
-                            // Certainty stratum: both halves empty -> weight unchanged (1.0)
-                            continue;
-                        }
-                        return Err(SurveyError::InvalidDesign(format!(
-                            "BRR requires >= 2 PSUs per non-certainty stratum (stratum {sid} has {})",
-                            psus.len()
-                        )));
+                    if s1_fpc[sid] == 1. {
+                        continue;
                     }
-                    let mid = psus.len() / 2;
-                    pairs.push((psus[..mid].to_vec(), psus[mid..].to_vec()));
+                    if psus.len() != 2 {
+                        return Err(SurveyError::InvalidDesign(format!("BRR requires exactly two non-certainty PSUs per stratum, got {} in stratum {sid}",psus.len())));
+                    }
+                    pairs.push((psus[0], psus[1], (1. - s1_fpc[sid]).sqrt()));
                 }
                 if pairs.is_empty() {
                     return Err(SurveyError::InvalidDesign(
@@ -149,39 +199,16 @@ impl ReplicateDesign {
                 let l_strata = pairs.len();
                 let had = hadamard_matrix(l_strata + 1)?;
                 let order = had.len();
-                // Use columns 1..order (skipping all-+1 column 0) if order - 1 >= l_strata,
-                // or full `order` columns? Standard R `survey::brrweights`: uses `order` rows
-                // (or columns 1..order, i.e., `order` replicates if all columns or `order - 1`?
-                // Wait: in R `hadamard`, columns 2..order are balanced (+1/-1 half each), total R = order
-                // if column 0 is excluded and we pick `order` rows? Wait: for Hadamard of order H:
-                // rows 1..H-1 (H-1 rows) OR cols 1..H-1 (H-1 cols) have exact half +1, half -1, AND
-                // are mutually orthogonal! Total replicates R = H if we include col 0? No, col 0 is all +1s
-                // which wouldn't vary! If order >= l_strata + 1, columns 1..order give `order - 1 >= l_strata`
-                // orthogonal balanced contrasts; or we can use `R = order - 1` (or `order` if rounded to next multiple of 4).
-                // Wait: in R `survey::as.svrepdesign(type="BRR")`, `R = order` when `order > l_strata`?
-                // Let's check: Hadamard of order `H` has `H - 1` non-constant columns, each of length `H`!
-                // Wait: each stratum is assigned one non-constant column `c_h in 1..H`, and each ROW `r in 0..H`
-                // of the Hadamard matrix defines one REPLICATE `r`!
-                // CHECK THAT! Row `r` of `H` (`r = 0..H`):
-                // For two distinct strata `h1 != h2` assigned columns `c1 != c2` (both >= 1):
-                // Sum_{r=0..H-1} H[r][c1] = 0 (exact balance!)
-                // Sum_{r=0..H-1} H[r][c1] * H[r][c2] = 0 (exact orthogonality!)
-                // AND there are `R = H` replicates!! That's the textbook Hadamard BRR construction!
+                // Each stratum uses a distinct balanced column. Rows index replicates.
                 let n_reps = order;
                 let mut psu_mults = vec![1.0; n_reps * n_psu];
                 let delta = 1.0 - rho;
                 for r in 0..n_reps {
                     let rep_slice = &mut psu_mults[r * n_psu..(r + 1) * n_psu];
-                    for (h_idx, (half_a, half_b)) in pairs.iter().enumerate() {
-                        let sign = had[r][h_idx + 1] as f64;
-                        let ma = 1.0 + delta * sign;
-                        let mb = 1.0 - delta * sign;
-                        for &p in half_a {
-                            rep_slice[p] = ma;
-                        }
-                        for &p in half_b {
-                            rep_slice[p] = mb;
-                        }
+                    for (h_idx, &(a, b, root)) in pairs.iter().enumerate() {
+                        let contrast = delta * root * had[r][h_idx + 1] as f64;
+                        rep_slice[a] = 1. + contrast;
+                        rep_slice[b] = 1. - contrast;
                     }
                 }
                 let scale = 1.0 / ((n_reps as f64) * delta * delta);
@@ -201,140 +228,90 @@ impl ReplicateDesign {
                     },
                 })
             }
-            ReplicateMethod::Jk1 => {
-                if n_psu < 2 {
-                    return Err(SurveyError::InvalidDesign(
-                        "JK1 requires at least 2 PSUs".to_string(),
-                    ));
+            ReplicateMethod::Jk1 | ReplicateMethod::Jkn => {
+                let jk1 = matches!(method, ReplicateMethod::Jk1);
+                let mut group = vec![0; n_psu];
+                let mut sizes = Vec::new();
+                let mut deleted = Vec::with_capacity(n_psu);
+                let mut rscales = Vec::with_capacity(n_psu);
+                let mut degf = 0;
+                if jk1 {
+                    if n_psu < 2 {
+                        return Err(SurveyError::InvalidDesign("JK1 needs two PSUs".into()));
+                    }
+                    if strata_psus.len() > 1 && s1_fpc.iter().any(|&f| f > 0.) {
+                        return Err(SurveyError::InvalidDesign(
+                            "use JKn for stratified FPC".into(),
+                        ));
+                    }
+                    sizes.push(n_psu);
+                    deleted.extend(0..n_psu);
+                    degf = n_psu - 1;
+                    rscales.resize(n_psu, 1.);
+                } else {
+                    for (&sid, psus) in &strata_psus {
+                        let m = psus.len();
+                        let f = s1_fpc[sid];
+                        sizes.push(m);
+                        for &id in psus {
+                            group[id] = sid;
+                        }
+                        if f == 1. {
+                            continue;
+                        }
+                        if m < 2 {
+                            return Err(SurveyError::InvalidDesign(format!(
+                                "JKn needs two PSUs in non-certainty stratum {sid}"
+                            )));
+                        }
+                        degf += m - 1;
+                        deleted.extend_from_slice(psus);
+                        rscales.resize(deleted.len(), (1. - f) * (m - 1) as f64 / m as f64);
+                    }
                 }
-                let n_reps = n_psu;
-                let mut psu_mults = vec![(n_reps as f64) / ((n_reps - 1) as f64); n_reps * n_psu];
-                for r in 0..n_reps {
-                    psu_mults[r * n_psu + r] = 0.0;
+                let n_reps = deleted.len();
+                if n_reps == 0 {
+                    return Err(SurveyError::InvalidDesign("no non-certainty PSUs".into()));
                 }
-                let scale = ((n_reps - 1) as f64) / (n_reps as f64);
-                let rscales = vec![1.0; n_reps];
+                let scale = if jk1 {
+                    (1. - s1_fpc[0]) * (n_psu - 1) as f64 / n_psu as f64
+                } else {
+                    1.
+                };
                 Ok(Self {
                     weights,
                     n_reps,
                     scale,
                     rscales,
                     mse,
-                    degf: (n_reps - 1).max(1),
-                    domain: design.domain().map(|d| d.to_vec()),
-                    storage: ReplicateStorage::PsuMultipliers {
-                        obs_to_psu,
-                        n_psu,
-                        psu_mults,
-                    },
-                })
-            }
-            ReplicateMethod::Jkn => {
-                let mut rep_cols_mults: Vec<Vec<f64>> = Vec::new();
-                let mut rscales: Vec<f64> = Vec::new();
-
-                for (&sid, psus) in &strata_psus {
-                    let nh = psus.len();
-                    let fh = s1_fpc[sid];
-                    if nh < 2 {
-                        if fh >= 1.0 - 1e-12 {
-                            continue;
-                        }
-                        return Err(SurveyError::InvalidDesign(format!(
-                            "JKn requires >= 2 PSUs per non-certainty stratum (stratum {sid} has {nh})"
-                        )));
-                    }
-                    let nh_f = nh as f64;
-                    let inflation = nh_f / (nh_f - 1.0);
-                    let rscale = (1.0 - fh).max(0.0) * (nh_f - 1.0) / nh_f;
-                    for &drop_psu in psus {
-                        let mut mult = vec![1.0; n_psu];
-                        for &p in psus {
-                            mult[p] = if p == drop_psu { 0.0 } else { inflation };
-                        }
-                        rep_cols_mults.push(mult);
-                        rscales.push(rscale);
-                    }
-                }
-                if rep_cols_mults.is_empty() {
-                    return Err(SurveyError::InvalidDesign(
-                        "JKn produced zero replicates (no non-certainty strata with >= 2 PSUs)"
-                            .to_string(),
-                    ));
-                }
-                let n_reps = rep_cols_mults.len();
-                let mut psu_mults = Vec::with_capacity(n_reps * n_psu);
-                for col in rep_cols_mults {
-                    psu_mults.extend(col);
-                }
-                let degf = n_reps.saturating_sub(strata_psus.len()).max(1);
-                Ok(Self {
-                    weights,
-                    n_reps,
-                    scale: 1.0,
-                    rscales,
-                    mse,
                     degf,
                     domain: design.domain().map(|d| d.to_vec()),
-                    storage: ReplicateStorage::PsuMultipliers {
+                    storage: ReplicateStorage::Jackknife {
                         obs_to_psu,
-                        n_psu,
-                        psu_mults,
+                        group,
+                        sizes,
+                        deleted,
                     },
                 })
             }
             ReplicateMethod::Bootstrap { replicates, seed } => {
                 if replicates < 2 {
                     return Err(SurveyError::InvalidSpec(
-                        "bootstrap requires replicates >= 2".to_string(),
+                        "bootstrap needs at least two replicates".into(),
                     ));
                 }
-                let mut rng = Xoshiro256PlusPlus::from_seed(seed);
-                let mut psu_mults = vec![1.0; replicates * n_psu];
-
-                for r in 0..replicates {
-                    let rep_slice = &mut psu_mults[r * n_psu..(r + 1) * n_psu];
-                    for (&sid, psus) in &strata_psus {
-                        let nh = psus.len();
-                        let fh = s1_fpc[sid];
-                        if nh < 2 {
-                            if fh >= 1.0 - 1e-12 {
-                                continue;
-                            }
-                            return Err(SurveyError::InvalidDesign(format!(
-                                "bootstrap requires >= 2 PSUs per non-certainty stratum (stratum {sid} has {nh})"
-                            )));
-                        }
-                        let mh = nh - 1;
-                        let mut counts = vec![0usize; nh];
-                        for _ in 0..mh {
-                            let idx = rng.gen_range(nh);
-                            counts[idx] += 1;
-                        }
-                        // Rao-Wu-Yue-Beaumont rescaled bootstrap weight multiplier
-                        let root = (1.0 - fh).max(0.0).sqrt();
-                        let ratio = (nh as f64) / (mh as f64);
-                        for (local_idx, &psu_id) in psus.iter().enumerate() {
-                            let m_star = counts[local_idx] as f64;
-                            rep_slice[psu_id] = (1.0 - root) + root * ratio * m_star;
-                        }
-                    }
-                }
-                let scale = 1.0 / (replicates as f64);
-                let rscales = vec![1.0; replicates];
+                let stages = BootstrapStage::compile(design)?;
+                let mut stream = SplitMix64::new(seed);
+                let seeds = (0..replicates).map(|_| stream.next_u64()).collect();
                 Ok(Self {
                     weights,
                     n_reps: replicates,
-                    scale,
-                    rscales,
+                    scale: 1. / (replicates - usize::from(!mse)) as f64,
+                    rscales: vec![1.; replicates],
                     mse,
-                    degf: design.degf(),
-                    domain: design.domain().map(|d| d.to_vec()),
-                    storage: ReplicateStorage::PsuMultipliers {
-                        obs_to_psu,
-                        n_psu,
-                        psu_mults,
-                    },
+                    degf: design.degf().min(replicates - 1),
+                    domain: design.domain().map(|m| m.to_vec()),
+                    storage: ReplicateStorage::Bootstrap { stages, seeds },
                 })
             }
         }
@@ -395,6 +372,9 @@ impl ReplicateDesign {
                         "rscales length {} != n_reps={n_reps}",
                         rs.len()
                     )));
+                }
+                if rs.iter().any(|v| !v.is_finite() || *v < 0.) {
+                    return Err(SurveyError::InvalidSpec("invalid replicate scales".into()));
                 }
                 rs
             }
@@ -480,8 +460,17 @@ impl ReplicateDesign {
         self.domain.as_deref()
     }
 
-    /// Fills `dst` (length `n`) with replicate `r` weights in a streaming, zero-extra-heap manner.
+    /// Fills `dst` (length `n`) with replicate `r` weights without materializing other columns.
     pub fn fill_replicate_weights(&self, r: usize, dst: &mut [f64]) -> Result<()> {
+        self.fill_with_scratch(r, dst, &mut Vec::new())
+    }
+
+    pub(crate) fn fill_with_scratch(
+        &self,
+        r: usize,
+        dst: &mut [f64],
+        scratch: &mut Vec<f64>,
+    ) -> Result<()> {
         let n = self.weights.len();
         if r >= self.n_reps {
             return Err(SurveyError::InvalidSpec(format!(
@@ -496,6 +485,13 @@ impl ReplicateDesign {
             )));
         }
         match &self.storage {
+            ReplicateStorage::Bootstrap { stages, seeds } => {
+                let mut rng = Xoshiro256PlusPlus::from_seed(seeds[r]);
+                dst.copy_from_slice(&self.weights);
+                for stage in stages {
+                    stage.apply(&mut rng, scratch, dst);
+                }
+            }
             ReplicateStorage::PsuMultipliers {
                 obs_to_psu,
                 n_psu,
@@ -504,6 +500,25 @@ impl ReplicateDesign {
                 let mult = &psu_mults[r * n_psu..(r + 1) * n_psu];
                 for i in 0..n {
                     dst[i] = self.weights[i] * mult[obs_to_psu[i]];
+                }
+            }
+            ReplicateStorage::Jackknife {
+                obs_to_psu,
+                group,
+                sizes,
+                deleted,
+            } => {
+                let id = deleted[r];
+                let g = group[id];
+                let m = sizes[g] as f64;
+                for (i, &psu) in obs_to_psu.iter().enumerate() {
+                    dst[i] = if psu == id {
+                        0.
+                    } else if group[psu] == g {
+                        self.weights[i] * (m / (m - 1.))
+                    } else {
+                        self.weights[i]
+                    };
                 }
             }
             ReplicateStorage::ExplicitColumns { rep_cols } => {
@@ -516,10 +531,11 @@ impl ReplicateDesign {
     /// Materializes a replicate design into explicit weight columns (used when calibrating replicates).
     pub fn to_explicit_columns(&self) -> Result<Vec<Vec<f64>>> {
         let n = self.weights.len();
+        let mut scratch = Vec::new();
         let mut cols = Vec::with_capacity(self.n_reps);
         for r in 0..self.n_reps {
             let mut buf = vec![0.0; n];
-            self.fill_replicate_weights(r, &mut buf)?;
+            self.fill_with_scratch(r, &mut buf, &mut scratch)?;
             cols.push(buf);
         }
         Ok(cols)
@@ -552,9 +568,10 @@ impl ReplicateDesign {
 
         let rep_estimates: Vec<Vec<f64>> = if n_workers == 1 || r_total <= 2 {
             let mut wbuf = vec![0.0; n];
+            let mut scratch = Vec::new();
             let mut out = Vec::with_capacity(r_total);
             for r in 0..r_total {
-                self.fill_replicate_weights(r, &mut wbuf)?;
+                self.fill_with_scratch(r, &mut wbuf, &mut scratch)?;
                 let est = eval_fn(&wbuf)?;
                 if est.len() != p {
                     return Err(SurveyError::DimensionMismatch(format!(
@@ -578,9 +595,10 @@ impl ReplicateDesign {
                     let eval_ref = &eval_fn;
                     handles.push(scope.spawn(move || -> Result<Vec<Vec<f64>>> {
                         let mut wbuf = vec![0.0; n];
+                        let mut scratch = Vec::new();
                         let mut local = Vec::with_capacity(end - start);
                         for r in start..end {
-                            self.fill_replicate_weights(r, &mut wbuf)?;
+                            self.fill_with_scratch(r, &mut wbuf, &mut scratch)?;
                             let est = eval_ref(&wbuf)?;
                             if est.len() != p {
                                 return Err(SurveyError::DimensionMismatch(format!(
@@ -647,6 +665,93 @@ impl ReplicateDesign {
         Ok(vcov)
     }
 
+    // Update the full total by (stratum total - m * deleted PSU total)/(m - 1).
+    // Two passes over deletions suffice even with replicate-mean centering.
+    pub(crate) fn jackknife_cov(
+        &self,
+        cols: &[&[f64]],
+        full: &[f64],
+        sw: f64,
+        total: bool,
+    ) -> Option<Result<Vec<f64>>> {
+        let ReplicateStorage::Jackknife {
+            obs_to_psu,
+            group,
+            sizes,
+            deleted,
+        } = &self.storage
+        else {
+            return None;
+        };
+        let p = cols.len();
+        let width = p + 1;
+        let mut psu = vec![0.; group.len() * width];
+        let mut strata = vec![0.; sizes.len() * width];
+        let mut occupied = 0;
+        for (i, &id) in obs_to_psu.iter().enumerate() {
+            if self.domain.as_ref().is_some_and(|m| !m[i]) {
+                continue;
+            }
+            let w = self.weights[i];
+            let a = id * width;
+            let b = group[id] * width;
+            if psu[a] == 0. {
+                occupied += 1;
+            }
+            psu[a] += w;
+            strata[b] += w;
+            for (j, col) in cols.iter().enumerate() {
+                let v = w * col[i];
+                psu[a + 1 + j] += v;
+                strata[b + 1 + j] += v;
+            }
+        }
+        let estimate = |id: usize, out: &mut [f64]| -> Result<()> {
+            let g = group[id];
+            let m = sizes[g] as f64;
+            let delta = |j: usize| (strata[g * width + j] - m * psu[id * width + j]) / (m - 1.);
+            let den = sw + delta(0);
+            if !total && (den <= 0. || (occupied == 1 && psu[id * width] > 0.)) {
+                return Err(SurveyError::EmptyData(
+                    "zero domain weight after PSU deletion".into(),
+                ));
+            }
+            for j in 0..p {
+                out[j] = if total {
+                    delta(j + 1)
+                } else {
+                    (delta(j + 1) - full[j] * delta(0)) / den
+                };
+            }
+            Ok(())
+        };
+        let mut out = vec![0.; p];
+        let mut center = vec![0.; p];
+        let mut cov = vec![0.; p * p];
+        Some((|| {
+            if !self.mse {
+                for &id in deleted {
+                    estimate(id, &mut out)?;
+                    for j in 0..p {
+                        center[j] += out[j] / self.n_reps as f64;
+                    }
+                }
+            }
+            for (r, &id) in deleted.iter().enumerate() {
+                estimate(id, &mut out)?;
+                for j in 0..p {
+                    for k in 0..p {
+                        cov[j * p + k] += self.scale
+                            * self.rscales[r]
+                            * (out[j] - center[j])
+                            * (out[k] - center[k]);
+                    }
+                }
+            }
+            Ok(cov)
+        })())
+    }
+
     /// Streams PSU-level replicate multipliers directly for fast vectorized descriptive
     /// estimators (mean/total/ratio) without calling a generic closure if desired, or
     /// reuses `variance_with` cleanly.
@@ -657,7 +762,7 @@ impl ReplicateDesign {
                 n_psu,
                 psu_mults,
             } => Some((obs_to_psu, *n_psu, psu_mults)),
-            ReplicateStorage::ExplicitColumns { .. } => None,
+            _ => None,
         }
     }
 }

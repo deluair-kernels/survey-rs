@@ -10,11 +10,11 @@ use std::io::{self, Read};
 use std::process::ExitCode;
 
 use survey_core::{
-    calibrate, post_stratify, rake, reg_term_test, svycoxph, svyglm, svymean, svyolr, svyquantile,
-    svyratio, svytotal, CalibrationMethod, CalibrationOptions, CoxTies, CsvTable, DesignRef,
-    GlmFamily, GlmLink, JsonValue, LonelyPsu, MeanTotalResult, OlrLink, QuantileMethod,
-    RakingMargin, ReplicateDesign, ReplicateMethod, Result, StageSpec, SurveyDesign, SurveyError,
-    SvyCoxphOptions, SvyGlmOptions, SvyOlrOptions,
+    calibrate, calibrate_replicates, post_stratify, rake, reg_term_test, svycoxph, svyglm, svymean,
+    svyolr, svyquantile, svyratio, svytotal, CalibrationMethod, CalibrationOptions, CoxTies,
+    CsvTable, DesignRef, GlmFamily, GlmLink, GlmVce, JsonValue, LonelyPsu, MeanTotalResult,
+    OlrLink, QuantileMethod, RakingMargin, ReplicateDesign, ReplicateMethod, Result, StageSpec,
+    SurveyDesign, SurveyError, SvyCoxphOptions, SvyGlmOptions, SvyOlrOptions,
 };
 
 fn main() -> ExitCode {
@@ -165,7 +165,16 @@ fn get_opt<'a>(obj: &'a BTreeMap<String, JsonValue>, key: &str) -> Option<&'a Js
     obj.get(key).filter(|v| !matches!(v, JsonValue::Null))
 }
 
+fn missing(s: &str) -> bool {
+    let t = s.trim();
+    matches!(t, "" | ".")
+        || ["na", "nan", "null", "n/a"]
+            .iter()
+            .any(|v| t.eq_ignore_ascii_case(v))
+}
+
 struct ParsedData {
+    observed: Option<Vec<bool>>,
     n: usize,
     num_cols: BTreeMap<String, Vec<f64>>,
     str_cols: BTreeMap<String, Vec<String>>,
@@ -177,10 +186,85 @@ impl ParsedData {
         let mut str_cols = BTreeMap::new();
         let mut n = 0usize;
 
+        let omit = get_opt(obj, "na_rm")
+            .map(JsonValue::as_bool)
+            .transpose()?
+            .unwrap_or(false);
+        let mut analysis = std::collections::BTreeSet::new();
+        if omit {
+            let mut add_columns =
+                |fields: &BTreeMap<String, JsonValue>, keys: &[&str]| -> Result<()> {
+                    for key in keys {
+                        if let Some(val) = get_opt(fields, key) {
+                            match val {
+                                JsonValue::Array(items) => {
+                                    for item in items {
+                                        analysis.insert(item.as_str()?.to_string());
+                                    }
+                                }
+                                _ => {
+                                    analysis.insert(val.as_str()?.to_string());
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                };
+            add_columns(obj, &["var", "vars", "numerators", "denominators"])?;
+            if let Some(m) = get_opt(obj, "model") {
+                add_columns(
+                    m.as_object()?,
+                    &["response", "predictors", "time", "entry", "event"],
+                )?;
+            }
+        }
+        let mut observed: Option<Vec<bool>> = None;
+        let mut labels = std::collections::BTreeSet::new();
+        if let Some(d) = get_opt(obj, "design") {
+            let design = d.as_object()?;
+            let mut stages = vec![design];
+            if let Some(items) = get_opt(design, "stages") {
+                for item in items.as_array()? {
+                    stages.push(item.as_object()?);
+                }
+            }
+            for stage in stages {
+                for key in ["ids_col", "psu_col", "cluster_col", "strata_col"] {
+                    if let Some(name) = get_opt(stage, key) {
+                        labels.insert(name.as_str()?);
+                    }
+                }
+            }
+        }
         if let Some(csv) = csv_opt {
             n = csv.n_rows;
             for (name, col) in &csv.columns {
-                if let Ok(nums) = csv.get_f64_col(name) {
+                if labels.contains(name.as_str()) {
+                    str_cols.insert(name.clone(), col.clone());
+                }
+                if analysis.contains(name) {
+                    let mut nums = Vec::with_capacity(n);
+                    for (i, item) in col.iter().enumerate() {
+                        if missing(item) {
+                            observed.get_or_insert_with(|| vec![true; n])[i] = false;
+                            nums.push(0.);
+                        } else {
+                            nums.push(
+                                item.trim()
+                                    .parse::<f64>()
+                                    .ok()
+                                    .filter(|x| x.is_finite())
+                                    .ok_or_else(|| {
+                                        SurveyError::ParseError(format!(
+                                            "invalid {name} at row {}",
+                                            i + 1
+                                        ))
+                                    })?,
+                            );
+                        }
+                    }
+                    num_cols.insert(name.clone(), nums);
+                } else if let Ok(nums) = csv.get_f64_col(name) {
                     num_cols.insert(name.clone(), nums);
                 } else {
                     str_cols.insert(name.clone(), col.clone());
@@ -201,6 +285,24 @@ impl ParsedData {
                             "column '{name}' length {} != n={n}",
                             arr.len()
                         )));
+                    }
+                    if num_cols.contains_key(name) || str_cols.contains_key(name) {
+                        return Err(SurveyError::ParseError(format!("duplicate column {name}")));
+                    }
+                    if analysis.contains(name) {
+                        let mut nums = Vec::with_capacity(n);
+                        for (i, v) in arr.iter().enumerate() {
+                            if matches!(v, JsonValue::Null)
+                                || matches!(v,JsonValue::String(t) if missing(t))
+                            {
+                                observed.get_or_insert_with(|| vec![true; n])[i] = false;
+                                nums.push(0.);
+                            } else {
+                                nums.push(v.as_f64()?);
+                            }
+                        }
+                        num_cols.insert(name.clone(), nums);
+                        continue;
                     }
                     let all_num = arr.iter().all(|v| matches!(v, JsonValue::Number(_)));
                     if all_num {
@@ -227,6 +329,7 @@ impl ParsedData {
         }
 
         Ok(Self {
+            observed,
             n,
             num_cols,
             str_cols,
@@ -242,6 +345,9 @@ impl ParsedData {
 
     fn get_str(&self, name: &str) -> Result<Vec<String>> {
         if let Some(col) = self.str_cols.get(name) {
+            if col.iter().any(|v| missing(v)) {
+                return Err(SurveyError::ParseError(format!("missing label in {name}")));
+            }
             return Ok(col.clone());
         }
         if let Some(nums) = self.num_cols.get(name) {
@@ -372,6 +478,31 @@ fn build_design_from_req(
         None
     };
 
+    if weights.len() != data.n || subpop_mask.as_ref().is_some_and(|m| m.len() != data.n) {
+        return Err(SurveyError::DimensionMismatch(
+            "weights or subpop length differs from data".into(),
+        ));
+    }
+    let subpop_mask = match (&data.observed, subpop_mask) {
+        (Some(obs), Some(mut mask)) => {
+            for (m, b) in mask.iter_mut().zip(obs) {
+                *m &= *b;
+            }
+            Some(mask)
+        }
+        (Some(obs), None) => Some(obs.clone()),
+        (_, mask) => mask,
+    };
+    let finish = |mut built: BuiltDesign| -> Result<BuiltDesign> {
+        if let Some(cal) = get_opt(obj, "calibration") {
+            built = apply_calibration_step(built, data, cal.as_object()?)?;
+        }
+        match (built, subpop_mask) {
+            (BuiltDesign::Taylor(d), Some(m)) => Ok(BuiltDesign::Taylor(d.subpop(m)?)),
+            (BuiltDesign::Replicate(d), Some(m)) => Ok(BuiltDesign::Replicate(d.subpop(m)?)),
+            (d, None) => Ok(d),
+        }
+    };
     // Check if explicit replicate weight columns or replicate conversion is requested
     if let Some(rep_cols_names) = get_opt(des_obj, "repweights_cols") {
         let names = rep_cols_names.as_array()?;
@@ -398,21 +529,11 @@ fn build_design_from_req(
         let degf = get_opt(des_obj, "degf")
             .map(|v| v.as_f64().map(|x| x.max(1.0) as usize))
             .transpose()?;
-        let mut rep = ReplicateDesign::from_explicit(weights, rep_cols, scale, rscales, mse, degf)?;
-        if let Some(mask) = subpop_mask {
-            rep = rep.subpop(mask)?;
-        }
-        return Ok(BuiltDesign::Replicate(rep));
+        return finish(BuiltDesign::Replicate(ReplicateDesign::from_explicit(
+            weights, rep_cols, scale, rscales, mse, degf,
+        )?));
     }
-
-    let mut taylor = SurveyDesign::new(weights, stages, nest, lonely_psu)?;
-
-    // Optional calibration step inside request
-    if let Some(cal_val) = get_opt(obj, "calibration") {
-        let cal_obj = cal_val.as_object()?;
-        taylor = apply_calibration_step(&taylor, data, cal_obj)?;
-    }
-
+    let taylor = SurveyDesign::new(weights, stages, nest, lonely_psu)?;
     if let Some(rep_val) = get_opt(des_obj, "replicate") {
         let rep_obj = rep_val.as_object()?;
         let method = parse_rep_method(rep_obj)?;
@@ -420,17 +541,11 @@ fn build_design_from_req(
             .map(|v| v.as_bool())
             .transpose()?
             .unwrap_or(true);
-        let mut rep = ReplicateDesign::from_design(&taylor, method, mse)?;
-        if let Some(mask) = subpop_mask {
-            rep = rep.subpop(mask)?;
-        }
-        return Ok(BuiltDesign::Replicate(rep));
+        return finish(BuiltDesign::Replicate(ReplicateDesign::from_design(
+            &taylor, method, mse,
+        )?));
     }
-
-    if let Some(mask) = subpop_mask {
-        taylor = taylor.subpop(mask)?;
-    }
-    Ok(BuiltDesign::Taylor(taylor))
+    finish(BuiltDesign::Taylor(taylor))
 }
 
 fn parse_rep_method(rep_obj: &BTreeMap<String, JsonValue>) -> Result<ReplicateMethod> {
@@ -451,14 +566,20 @@ fn parse_rep_method(rep_obj: &BTreeMap<String, JsonValue>) -> Result<ReplicateMe
         "jk1" => Ok(ReplicateMethod::Jk1),
         "jkn" => Ok(ReplicateMethod::Jkn),
         "bootstrap" | "rw" | "rwyb" => {
-            let replicates = get_opt(rep_obj, "replicates")
-                .map(|v| v.as_f64().map(|x| x.max(2.0) as usize))
-                .transpose()?
-                .unwrap_or(200);
-            let seed = get_opt(rep_obj, "seed")
-                .map(|v| v.as_f64().map(|x| x.max(0.0) as u64))
-                .transpose()?
-                .unwrap_or(20261231);
+            let integer = |key: &str, default: u64| -> Result<u64> {
+                let Some(val) = get_opt(rep_obj, key) else {
+                    return Ok(default);
+                };
+                let x = val.as_f64()?;
+                if !(0.0..=9007199254740991.).contains(&x) || x.fract() != 0. {
+                    return Err(SurveyError::InvalidSpec(format!(
+                        "invalid bootstrap integer {key}"
+                    )));
+                }
+                Ok(x as u64)
+            };
+            let replicates = integer("replicates", 200)? as usize;
+            let seed = integer("seed", 20261231)?;
             Ok(ReplicateMethod::Bootstrap { replicates, seed })
         }
         other => Err(SurveyError::InvalidSpec(format!(
@@ -468,10 +589,10 @@ fn parse_rep_method(rep_obj: &BTreeMap<String, JsonValue>) -> Result<ReplicateMe
 }
 
 fn apply_calibration_step(
-    design: &SurveyDesign,
+    design: BuiltDesign,
     data: &ParsedData,
     cal_obj: &BTreeMap<String, JsonValue>,
-) -> Result<SurveyDesign> {
+) -> Result<BuiltDesign> {
     let kind = get_opt(cal_obj, "type")
         .map(|v| Ok(v.as_str()?.to_ascii_lowercase()))
         .transpose()?
@@ -507,7 +628,14 @@ fn apply_calibration_step(
             for (k, v) in tot_obj {
                 targets.insert(k.clone(), v.as_f64()?);
             }
-            Ok(post_stratify(design, &strata, &targets)?.design)
+            let BuiltDesign::Taylor(d) = design else {
+                return Err(SurveyError::InvalidSpec(
+                    "post-stratification requires Taylor design".into(),
+                ));
+            };
+            Ok(BuiltDesign::Taylor(
+                post_stratify(&d, &strata, &targets)?.design,
+            ))
         }
         "rake" => {
             let margins_arr = cal_obj
@@ -532,7 +660,12 @@ fn apply_calibration_step(
                 }
                 margins.push(RakingMargin { labels, targets });
             }
-            Ok(rake(design, &margins, opts)?.design)
+            let BuiltDesign::Taylor(d) = design else {
+                return Err(SurveyError::InvalidSpec(
+                    "IPF requires Taylor design".into(),
+                ));
+            };
+            Ok(BuiltDesign::Taylor(rake(&d, &margins, opts)?.design))
         }
         "linear" | "greg" | "raking" | "logit" => {
             let method = match kind.as_str() {
@@ -574,7 +707,14 @@ fn apply_calibration_step(
                     x_mat[i * k + j] = col_slices[j][i];
                 }
             }
-            Ok(calibrate(design, &x_mat, k, &totals, None, method, opts)?.design)
+            match design {
+                BuiltDesign::Taylor(d) => Ok(BuiltDesign::Taylor(
+                    calibrate(&d, &x_mat, k, &totals, None, method, opts)?.design,
+                )),
+                BuiltDesign::Replicate(r) => Ok(BuiltDesign::Replicate(calibrate_replicates(
+                    &r, &x_mat, k, &totals, None, method, opts,
+                )?)),
+            }
         }
         other => Err(SurveyError::InvalidSpec(format!(
             "unknown calibration type '{other}'"
@@ -993,7 +1133,35 @@ fn handle_glm(
         .map(|v| v.as_f64())
         .transpose()?
         .unwrap_or(0.95);
+    let kind = get_opt(model, "vce")
+        .map(JsonValue::as_str)
+        .transpose()?
+        .unwrap_or("design")
+        .to_ascii_lowercase();
+    let vce = match kind.as_str() {
+        "design" => GlmVce::Design,
+        "hc0" => GlmVce::Hc0,
+        "hc1" => GlmVce::Hc1,
+        "hc2" => GlmVce::Hc2,
+        "hc3" => GlmVce::Hc3,
+        "crv1" => GlmVce::Crv1,
+        "crv2" => GlmVce::Crv2,
+        "crv3" => GlmVce::Crv3,
+        "hac" => {
+            let lag = get_opt(model, "lags")
+                .ok_or_else(|| SurveyError::InvalidSpec("HAC requires model.lags".into()))?
+                .as_f64()?;
+            if lag < 0. || lag.fract() != 0. {
+                return Err(SurveyError::InvalidSpec(
+                    "expected nonnegative integer HAC lag".into(),
+                ));
+            }
+            GlmVce::Hac(lag as usize)
+        }
+        _ => return Err(SurveyError::InvalidSpec(format!("unknown VCE {kind}"))),
+    };
     let opts = SvyGlmOptions {
+        vce,
         family,
         link,
         level,
@@ -1021,6 +1189,12 @@ fn handle_glm(
         )?,
     };
 
+    if !fit.omitted.is_empty() && get_opt(obj, "tests").is_some() {
+        return Err(SurveyError::InvalidSpec(format!(
+            "remove aliased columns before indexed tests: {:?}",
+            fit.omitted
+        )));
+    }
     let mut tests_out = Vec::new();
     if let Some(tests_val) = get_opt(obj, "tests") {
         for t_item in tests_val.as_array()? {
@@ -1075,6 +1249,15 @@ fn handle_glm(
                         .map(|s| JsonValue::String(s.clone()))
                         .collect(),
                 ),
+            );
+            m.insert(
+                "omitted".into(),
+                JsonValue::Array(fit.omitted.iter().cloned().map(JsonValue::String).collect()),
+            );
+            m.insert("vce".into(), JsonValue::String(kind));
+            m.insert(
+                "rank".into(),
+                JsonValue::Number(fit.coefficients.len() as f64),
             );
             m.insert("coefficients".to_string(), num_arr(&fit.coefficients));
             m.insert("std_errors".to_string(), num_arr(&fit.std_errors));
@@ -1293,6 +1476,9 @@ fn handle_coxph(
         .as_str()?;
     let time = data.get_num(time_col)?;
     let ev_raw = data.get_num(event_col)?;
+    if ev_raw.iter().any(|&v| v != 0. && v != 1.) {
+        return Err(SurveyError::InvalidSpec("Cox event must be 0 or 1".into()));
+    }
     let event: Vec<bool> = ev_raw.iter().map(|&v| v != 0.0).collect();
     let entry: Option<Vec<f64>> = match get_opt(model, "entry") {
         Some(v) => Some(data.get_num(v.as_str()?)?.to_vec()),

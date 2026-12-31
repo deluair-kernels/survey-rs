@@ -21,28 +21,30 @@ impl CsvTable {
         if rows.is_empty() {
             return Err(SurveyError::EmptyData("CSV input is empty".to_string()));
         }
-        let headers = rows[0].clone();
+        let n_rows = rows.len() - 1;
+        let mut rows = rows.into_iter();
+        let headers = rows.next().unwrap_or_default();
         if headers.is_empty() {
             return Err(SurveyError::ParseError(
                 "CSV header row is empty".to_string(),
             ));
         }
         let n_cols = headers.len();
-        let mut cols: Vec<Vec<String>> = vec![Vec::with_capacity(rows.len() - 1); n_cols];
-        for (r_idx, row) in rows.iter().enumerate().skip(1) {
+        let mut cols: Vec<Vec<String>> = vec![Vec::with_capacity(n_rows); n_cols];
+        for (r_idx, row) in rows.enumerate() {
             if row.len() != n_cols {
                 return Err(SurveyError::ParseError(format!(
                     "CSV row {} has {} fields, expected {}",
-                    r_idx + 1,
+                    r_idx + 2,
                     row.len(),
                     n_cols
                 )));
             }
-            for (c_idx, val) in row.iter().enumerate() {
-                cols[c_idx].push(val.clone());
+            for (c_idx, val) in row.into_iter().enumerate() {
+                cols[c_idx].push(val);
             }
         }
-        let n_rows = rows.len() - 1;
+
         if n_rows == 0 {
             return Err(SurveyError::EmptyData(
                 "CSV contains header only and zero data rows".to_string(),

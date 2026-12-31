@@ -573,8 +573,13 @@ fn test_svyglm_families_rao_scott_svyolr_and_svycoxph() {
                 link: None,
                 ..SvyGlmOptions::default()
             },
-        )
-        .expect("svyglm");
+        );
+        // The binary outcome is a deterministic threshold on a + 0.5*b.
+        if matches!(fam, GlmFamily::Binomial | GlmFamily::Quasibinomial) {
+            assert!(matches!(fit, Err(SurveyError::ConvergenceFailure(_))));
+            continue;
+        }
+        let fit = fit.expect("svyglm");
         assert!(fit.coefficients.iter().all(|v| v.is_finite()));
         assert!(fit.std_errors.iter().all(|&s| s.is_finite() && s > 0.0));
 

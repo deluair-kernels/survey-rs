@@ -201,19 +201,29 @@ pub fn svycoxph(
         })
         .collect();
 
-    // Pre-sort active indices by time descending (and entry times) for O(N) risk-set sweeps
+    // Compile risk-set order once for all iterations and replicates.
     let active_idx: Vec<usize> = (0..n).filter(|&i| active_mask[i]).collect();
     let entry_buf: Vec<f64> = match entry {
         Some(e) => e.to_vec(),
         None => vec![0.0; n],
     };
-    let has_delayed_entry = entry.is_some();
+    let mut entering = if entry.is_some() {
+        active_idx.clone()
+    } else {
+        Vec::new()
+    };
+    entering.sort_unstable_by(|&a, &b| entry_buf[a].total_cmp(&entry_buf[b]));
+    let plan = RiskPlan {
+        blocks: sorted_time_blocks(time, &active_idx),
+        entering,
+    };
+    let plan = &plan;
 
     let (null_ll, _, _) = eval_cox_ll_grad_info(
         time,
         event,
         &entry_buf,
-        has_delayed_entry,
+        plan,
         x,
         p,
         &norm_weights,
@@ -226,7 +236,7 @@ pub fn svycoxph(
         time,
         event,
         &entry_buf,
-        has_delayed_entry,
+        plan,
         x,
         p,
         &norm_weights,
@@ -241,10 +251,9 @@ pub fn svycoxph(
     let vcov = match design {
         DesignRef::Taylor(d) => {
             let scores = compute_cox_score_residuals(
-                time,
                 event,
                 &entry_buf,
-                has_delayed_entry,
+                plan,
                 x,
                 n,
                 p,
@@ -274,7 +283,7 @@ pub fn svycoxph(
                 time,
                 event,
                 &entry_buf,
-                has_delayed_entry,
+                plan,
                 x,
                 p,
                 &r_norm,
@@ -334,7 +343,7 @@ fn fit_cox_nr(
     time: &[f64],
     event: &[bool],
     entry: &[f64],
-    has_delayed_entry: bool,
+    plan: &RiskPlan,
     x: &[f64],
     p: usize,
     w: &[f64],
@@ -344,19 +353,10 @@ fn fit_cox_nr(
     tol: f64,
 ) -> Result<(Vec<f64>, f64, Vec<f64>, usize)> {
     let mut beta = vec![0.0; p];
-    let (mut ll, mut grad, mut info) = eval_cox_ll_grad_info(
-        time,
-        event,
-        entry,
-        has_delayed_entry,
-        x,
-        p,
-        w,
-        active_idx,
-        &beta,
-        ties,
-    )?;
+    let (mut ll, mut grad, mut info) =
+        eval_cox_ll_grad_info(time, event, entry, plan, x, p, w, active_idx, &beta, ties)?;
     let mut iters = 0usize;
+    let mut cand = vec![0.; p];
 
     for it in 1..=max_iter {
         let g_inf = grad.iter().fold(0.0f64, |acc, &v| acc.max(v.abs()));
@@ -367,28 +367,18 @@ fn fit_cox_nr(
         let mut alpha = 1.0;
         let mut accepted = false;
         while alpha >= 1e-6 {
-            let mut cand = vec![0.0; p];
             for j in 0..p {
                 cand[j] = beta[j] + alpha * step[j];
             }
-            if let Ok((cll, cgrad, cinfo)) = eval_cox_ll_grad_info(
-                time,
-                event,
-                entry,
-                has_delayed_entry,
-                x,
-                p,
-                w,
-                active_idx,
-                &cand,
-                ties,
-            ) {
+            if let Ok((cll, cgrad, cinfo)) =
+                eval_cox_ll_grad_info(time, event, entry, plan, x, p, w, active_idx, &cand, ties)
+            {
                 if cll.is_finite() && cll >= ll - 1e-12 * ll.abs().max(1.0) {
                     let step_norm = step
                         .iter()
                         .fold(0.0f64, |acc, &v| acc.max((alpha * v).abs()));
                     let dll = (cll - ll).abs();
-                    beta = cand;
+                    std::mem::swap(&mut beta, &mut cand);
                     ll = cll;
                     grad = cgrad;
                     info = cinfo;
@@ -407,7 +397,17 @@ fn fit_cox_nr(
         }
     }
 
+    if grad.iter().any(|g| !g.is_finite() || g.abs() >= tol) {
+        return Err(SurveyError::ConvergenceFailure(format!(
+            "Cox score did not converge after {iters} iterations"
+        )));
+    }
     Ok((beta, ll, info, iters))
+}
+
+struct RiskPlan {
+    blocks: Vec<(f64, Vec<usize>)>,
+    entering: Vec<usize>,
 }
 
 /// Groups active observations sorted by exit time ascending into blocks of equal time `t_m`.
@@ -418,7 +418,7 @@ fn sorted_time_blocks(time: &[f64], active_idx: &[usize]) -> Vec<(f64, Vec<usize
     for i in idx {
         let ti = time[i];
         if let Some((last_t, grp)) = blocks.last_mut() {
-            if (ti - *last_t).abs() <= 1e-14 {
+            if ti == *last_t {
                 grp.push(i);
                 continue;
             }
@@ -433,7 +433,7 @@ fn eval_cox_ll_grad_info(
     time: &[f64],
     event: &[bool],
     entry: &[f64],
-    has_delayed_entry: bool,
+    plan: &RiskPlan,
     x: &[f64],
     p: usize,
     w: &[f64],
@@ -441,7 +441,7 @@ fn eval_cox_ll_grad_info(
     beta: &[f64],
     ties: CoxTies,
 ) -> Result<(f64, Vec<f64>, Vec<f64>)> {
-    let blocks = sorted_time_blocks(time, active_idx);
+    let blocks = &plan.blocks;
     let n_total = time.len();
     let mut r_vals = vec![0.0; n_total];
     for &i in active_idx {
@@ -462,16 +462,31 @@ fn eval_cox_ll_grad_info(
     let mut grad = vec![0.0; p];
     let mut info = vec![0.0; p * p];
 
-    if !has_delayed_entry {
+    {
         // O(N) reverse accumulation from largest time down to smallest time!
         let mut s0 = 0.0;
         let mut s1 = vec![0.0; p];
         let mut s2 = vec![0.0; p * p];
 
-        for (_tm, grp) in blocks.iter().rev() {
-            let mut d0 = 0.0;
-            let mut d1 = vec![0.0; p];
-            let mut d2 = vec![0.0; p * p];
+        let mut entering = plan.entering.iter().rev().peekable();
+        let mut d1 = vec![0.; p];
+        let mut d2 = vec![0.; p * p];
+        for (tm, grp) in blocks.iter().rev() {
+            // Intervals are open at entry and closed at exit.
+            while let Some(&k) = entering.next_if(|&&k| entry[k] >= *tm) {
+                let wr = w[k] * r_vals[k];
+                let row = &x[k * p..(k + 1) * p];
+                s0 -= wr;
+                for a in 0..p {
+                    s1[a] -= wr * row[a];
+                    for b in a..p {
+                        s2[a * p + b] -= wr * row[a] * row[b];
+                    }
+                }
+            }
+            let mut d0 = 0.;
+            d1.fill(0.);
+            d2.fill(0.);
             let mut w_ev = 0.0;
             let mut d_count = 0usize;
 
@@ -549,95 +564,6 @@ fn eval_cox_ll_grad_info(
                 }
             }
         }
-    } else {
-        // Delayed entry: risk set R(t_m) = {k : entry[k] < t_m <= time[k]}
-        for (tm, grp) in &blocks {
-            let mut d0 = 0.0;
-            let mut d1 = vec![0.0; p];
-            let mut d2 = vec![0.0; p * p];
-            let mut w_ev = 0.0;
-            let mut d_count = 0usize;
-            for &i in grp {
-                if event[i] && w[i] > 0.0 {
-                    d_count += 1;
-                    w_ev += w[i];
-                    let wr = w[i] * r_vals[i];
-                    let row = &x[i * p..(i + 1) * p];
-                    d0 += wr;
-                    let mut eta = 0.0;
-                    for a in 0..p {
-                        eta += row[a] * beta[a];
-                        d1[a] += wr * row[a];
-                        for b in a..p {
-                            d2[a * p + b] += wr * row[a] * row[b];
-                        }
-                    }
-                    ll += w[i] * eta;
-                    for a in 0..p {
-                        grad[a] += w[i] * row[a];
-                    }
-                }
-            }
-            if d_count == 0 || w_ev <= 0.0 {
-                continue;
-            }
-            let mut s0 = 0.0;
-            let mut s1 = vec![0.0; p];
-            let mut s2 = vec![0.0; p * p];
-            for &k in active_idx {
-                if entry[k] < *tm && time[k] >= *tm {
-                    let wr = w[k] * r_vals[k];
-                    let row = &x[k * p..(k + 1) * p];
-                    s0 += wr;
-                    for a in 0..p {
-                        s1[a] += wr * row[a];
-                        for b in a..p {
-                            s2[a * p + b] += wr * row[a] * row[b];
-                        }
-                    }
-                }
-            }
-            match ties {
-                CoxTies::Breslow => {
-                    ll -= w_ev * s0.max(1e-300).ln();
-                    for a in 0..p {
-                        let xbar_a = s1[a] / s0;
-                        grad[a] -= w_ev * xbar_a;
-                        for b in a..p {
-                            let xbar_b = s1[b] / s0;
-                            let val = w_ev * (s2[a * p + b] / s0 - xbar_a * xbar_b);
-                            info[a * p + b] += val;
-                            if a != b {
-                                info[b * p + a] += val;
-                            }
-                        }
-                    }
-                }
-                CoxTies::Efron => {
-                    let w_step = w_ev / (d_count as f64);
-                    for l in 0..d_count {
-                        let alpha = (l as f64) / (d_count as f64);
-                        let s0l = (s0 - alpha * d0).max(1e-300);
-                        ll -= w_step * s0l.ln();
-                        for a in 0..p {
-                            let s1la = s1[a] - alpha * d1[a];
-                            let xbar_a = s1la / s0l;
-                            grad[a] -= w_step * xbar_a;
-                            for b in a..p {
-                                let s1lb = s1[b] - alpha * d1[b];
-                                let s2lab = s2[a * p + b] - alpha * d2[a * p + b];
-                                let xbar_b = s1lb / s0l;
-                                let val = w_step * (s2lab / s0l - xbar_a * xbar_b);
-                                info[a * p + b] += val;
-                                if a != b {
-                                    info[b * p + a] += val;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 
     Ok((ll, grad, info))
@@ -645,10 +571,9 @@ fn eval_cox_ll_grad_info(
 
 #[allow(clippy::too_many_arguments)]
 fn compute_cox_score_residuals(
-    time: &[f64],
     event: &[bool],
     entry: &[f64],
-    has_delayed_entry: bool,
+    plan: &RiskPlan,
     x: &[f64],
     n: usize,
     p: usize,
@@ -657,7 +582,7 @@ fn compute_cox_score_residuals(
     beta: &[f64],
     ties: CoxTies,
 ) -> Result<Vec<f64>> {
-    let blocks = sorted_time_blocks(time, active_idx);
+    let blocks = &plan.blocks;
     let mut r_vals = vec![0.0; n];
     for &i in active_idx {
         let row = &x[i * p..(i + 1) * p];
@@ -670,7 +595,7 @@ fn compute_cox_score_residuals(
 
     let mut scores = vec![0.0; n * p];
 
-    if !has_delayed_entry {
+    {
         // Compute S0, S1 at each block in reverse, then prefix-accumulate hazard terms forward!
         let m_blocks = blocks.len();
         let mut s0_vec = vec![0.0; m_blocks];
@@ -682,9 +607,17 @@ fn compute_cox_score_residuals(
 
         let mut s0 = 0.0;
         let mut s1 = vec![0.0; p];
-        for (m, (_tm, grp)) in blocks.iter().enumerate().rev() {
+        let mut entering = plan.entering.iter().rev().peekable();
+        for (m, (tm, grp)) in blocks.iter().enumerate().rev() {
+            while let Some(&k) = entering.next_if(|&&k| entry[k] >= *tm) {
+                let wr = w[k] * r_vals[k];
+                s0 -= wr;
+                for a in 0..p {
+                    s1[a] -= wr * x[k * p + a];
+                }
+            }
             let mut d0 = 0.0;
-            let mut d1 = vec![0.0; p];
+            let d1 = &mut d1_vec[m];
             let mut w_ev = 0.0;
             let mut d_count = 0usize;
             for &i in grp {
@@ -704,9 +637,9 @@ fn compute_cox_score_residuals(
                 }
             }
             s0_vec[m] = s0;
-            s1_vec[m] = s1.clone();
+            s1_vec[m].copy_from_slice(&s1);
             d0_vec[m] = d0;
-            d1_vec[m] = d1;
+
             w_ev_vec[m] = w_ev;
             d_count_vec[m] = d_count;
         }
@@ -715,7 +648,18 @@ fn compute_cox_score_residuals(
         let mut cum_dh0 = 0.0;
         let mut cum_dh1 = vec![0.0; p];
 
-        for (m, (_tm, grp)) in blocks.iter().enumerate() {
+        let mut entering = plan.entering.iter().peekable();
+        let mut blk_dh1_full = vec![0.; p];
+        let mut blk_dh1_fail = vec![0.; p];
+        let mut mean_xbar_fail = vec![0.; p];
+        for (m, (tm, grp)) in blocks.iter().enumerate() {
+            // Cancel the cumulative hazard through entry before adding
+            // the exit-time contribution (including Efron tie adjustments).
+            while let Some(&k) = entering.next_if(|&&k| entry[k] < *tm) {
+                for a in 0..p {
+                    scores[k * p + a] = w[k] * r_vals[k] * (x[k * p + a] * cum_dh0 - cum_dh1[a]);
+                }
+            }
             let d_count = d_count_vec[m];
             let w_ev = w_ev_vec[m];
             if d_count == 0 || w_ev <= 0.0 {
@@ -725,7 +669,7 @@ fn compute_cox_score_residuals(
                     let row = &x[i * p..(i + 1) * p];
                     let out = &mut scores[i * p..(i + 1) * p];
                     for a in 0..p {
-                        out[a] = -wr * (row[a] * cum_dh0 - cum_dh1[a]);
+                        out[a] += -wr * (row[a] * cum_dh0 - cum_dh1[a]);
                     }
                 }
                 continue;
@@ -753,7 +697,7 @@ fn compute_cox_score_residuals(
                             } else {
                                 0.0
                             };
-                            out[a] = ev_part - wr * (row[a] * cum_dh0 - cum_dh1[a]);
+                            out[a] += ev_part - wr * (row[a] * cum_dh0 - cum_dh1[a]);
                         }
                     }
                 }
@@ -763,10 +707,10 @@ fn compute_cox_score_residuals(
                     // for failed obs weight in Efron risk set l is (1 - l/d_count) and failure score is (1/d_count)*(row - xbar_{m,l})
                     let w_step = w_ev / (d_count as f64);
                     let mut blk_dh0_full = 0.0;
-                    let mut blk_dh1_full = vec![0.0; p];
+                    blk_dh1_full.fill(0.);
                     let mut blk_dh0_fail = 0.0;
-                    let mut blk_dh1_fail = vec![0.0; p];
-                    let mut mean_xbar_fail = vec![0.0; p];
+                    blk_dh1_fail.fill(0.);
+                    mean_xbar_fail.fill(0.);
 
                     for l in 0..d_count {
                         let alpha = (l as f64) / (d_count as f64);
@@ -790,14 +734,14 @@ fn compute_cox_score_residuals(
                             let h0 = cum_dh0 + blk_dh0_fail;
                             for a in 0..p {
                                 let h1 = cum_dh1[a] + blk_dh1_fail[a];
-                                out[a] =
+                                out[a] +=
                                     w[i] * (row[a] - mean_xbar_fail[a]) - wr * (row[a] * h0 - h1);
                             }
                         } else {
                             let h0 = cum_dh0 + blk_dh0_full;
                             for a in 0..p {
                                 let h1 = cum_dh1[a] + blk_dh1_full[a];
-                                out[a] = -wr * (row[a] * h0 - h1);
+                                out[a] += -wr * (row[a] * h0 - h1);
                             }
                         }
                     }
@@ -805,86 +749,6 @@ fn compute_cox_score_residuals(
                     cum_dh0 += blk_dh0_full;
                     for a in 0..p {
                         cum_dh1[a] += blk_dh1_full[a];
-                    }
-                }
-            }
-        }
-    } else {
-        // Delayed entry score residuals (exact O(n_events * n_active))
-        for (tm, grp) in &blocks {
-            let mut d_count = 0usize;
-            let mut w_ev = 0.0;
-            let mut d0 = 0.0;
-            let mut d1 = vec![0.0; p];
-            for &i in grp {
-                if event[i] && w[i] > 0.0 {
-                    d_count += 1;
-                    w_ev += w[i];
-                    let wr = w[i] * r_vals[i];
-                    let row = &x[i * p..(i + 1) * p];
-                    d0 += wr;
-                    for a in 0..p {
-                        d1[a] += wr * row[a];
-                    }
-                }
-            }
-            if d_count == 0 || w_ev <= 0.0 {
-                continue;
-            }
-            let mut s0 = 0.0;
-            let mut s1 = vec![0.0; p];
-            for &k in active_idx {
-                if entry[k] < *tm && time[k] >= *tm {
-                    let wr = w[k] * r_vals[k];
-                    let row = &x[k * p..(k + 1) * p];
-                    s0 += wr;
-                    for a in 0..p {
-                        s1[a] += wr * row[a];
-                    }
-                }
-            }
-            match ties {
-                CoxTies::Breslow => {
-                    let dh0 = w_ev / s0;
-                    for &k in active_idx {
-                        if entry[k] < *tm && time[k] >= *tm {
-                            let wr = w[k] * r_vals[k];
-                            let row = &x[k * p..(k + 1) * p];
-                            let is_ev = (time[k] - *tm).abs() <= 1e-14 && event[k] && w[k] > 0.0;
-                            let out = &mut scores[k * p..(k + 1) * p];
-                            for a in 0..p {
-                                let xbar = s1[a] / s0;
-                                if is_ev {
-                                    out[a] += w[k] * (row[a] - xbar);
-                                }
-                                out[a] -= wr * dh0 * (row[a] - xbar);
-                            }
-                        }
-                    }
-                }
-                CoxTies::Efron => {
-                    let w_step = w_ev / (d_count as f64);
-                    for l in 0..d_count {
-                        let alpha = (l as f64) / (d_count as f64);
-                        let s0l = (s0 - alpha * d0).max(1e-300);
-                        let dh0 = w_step / s0l;
-                        for &k in active_idx {
-                            if entry[k] < *tm && time[k] >= *tm {
-                                let wr = w[k] * r_vals[k];
-                                let row = &x[k * p..(k + 1) * p];
-                                let is_ev =
-                                    (time[k] - *tm).abs() <= 1e-14 && event[k] && w[k] > 0.0;
-                                let out = &mut scores[k * p..(k + 1) * p];
-                                let risk_mult = if is_ev { 1.0 - alpha } else { 1.0 };
-                                for a in 0..p {
-                                    let xbar = (s1[a] - alpha * d1[a]) / s0l;
-                                    if is_ev {
-                                        out[a] += (w[k] / (d_count as f64)) * (row[a] - xbar);
-                                    }
-                                    out[a] -= risk_mult * wr * dh0 * (row[a] - xbar);
-                                }
-                            }
-                        }
                     }
                 }
             }

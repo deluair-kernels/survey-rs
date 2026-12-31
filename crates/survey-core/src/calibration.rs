@@ -80,6 +80,16 @@ pub fn calibrate_weights(
     method: CalibrationMethod,
     opts: CalibrationOptions,
 ) -> Result<CalibratedWeightsOutput> {
+    if !opts.tol.is_finite()
+        || opts.tol <= 0.
+        || opts.max_iter == 0
+        || d.iter().any(|&v| !v.is_finite() || v < 0.)
+        || x_mat.iter().any(|v| !v.is_finite())
+    {
+        return Err(SurveyError::InvalidSpec(
+            "invalid calibration weights, controls or matrix".into(),
+        ));
+    }
     let n = d.len();
     if n == 0 || k == 0 {
         return Err(SurveyError::EmptyData(
@@ -215,6 +225,11 @@ pub fn calibrate_weights(
         }
         iters = 1;
         let err = rel_err(&res_after);
+        if !err.is_finite() || err > opts.tol {
+            return Err(SurveyError::NumericalFailure(format!(
+                "GREG residual {err} exceeds tolerance"
+            )));
+        }
         let w_cal: Vec<f64> = d.iter().zip(&g).map(|(&di, &gi)| di * gi).collect();
         return Ok((w_cal, g, metric_w, iters, err));
     }
@@ -264,7 +279,7 @@ pub fn calibrate_weights(
         }
     }
 
-    if err > (opts.tol * 1e4).max(1e-5) {
+    if err > opts.tol {
         return Err(SurveyError::ConvergenceFailure(format!(
             "calibration did not converge within {} iterations (max_rel_err={err:.3e})",
             opts.max_iter
@@ -390,6 +405,11 @@ pub fn rake(
     margins: &[RakingMargin],
     opts: CalibrationOptions,
 ) -> Result<CalibratedDesign> {
+    if !opts.tol.is_finite() || opts.tol <= 0. || opts.max_iter == 0 {
+        return Err(SurveyError::InvalidSpec(
+            "invalid rake tolerance or iteration limit".into(),
+        ));
+    }
     if margins.is_empty() {
         return Err(SurveyError::InvalidSpec(
             "rake requires at least one margin".to_string(),
@@ -495,7 +515,7 @@ pub fn rake(
         }
     }
 
-    if max_rel_error > (opts.tol * 1e4).max(1e-5) {
+    if max_rel_error > opts.tol {
         return Err(SurveyError::ConvergenceFailure(format!(
             "rake did not converge in {} iterations (max_rel_err={max_rel_error:.3e})",
             opts.max_iter
@@ -524,9 +544,7 @@ pub fn rake(
                 }
             }
         }
-        if let Ok(proj) = SurveyDesign::compute_cal_projection(z_mat, total_cols, w) {
-            out_design.push_projection(proj);
-        }
+        out_design.push_projection(SurveyDesign::compute_cal_projection(z_mat, total_cols, w)?);
     }
 
     Ok(CalibratedDesign {
@@ -557,60 +575,48 @@ pub fn calibrate_replicates(
         opts,
     )?;
 
-    let raw_cols = rep_design.to_explicit_columns()?;
-    let n_reps = raw_cols.len();
+    let n_reps = rep_design.n_reps();
     let n_threads = std::thread::available_parallelism()
         .map(|v| v.get())
         .unwrap_or(1)
         .min(n_reps);
 
-    let cal_cols: Vec<Vec<f64>> = if n_threads <= 1 || n_reps <= 2 {
-        let mut out = Vec::with_capacity(n_reps);
-        for col in &raw_cols {
-            let (wc, _, _, _, _) =
-                calibrate_weights(col, x_mat, k, totals, q_weights, method, opts)?;
-            out.push(wc);
-        }
-        out
-    } else {
-        let chunk_size = n_reps.div_ceil(n_threads);
-        let chunks: Vec<Result<Vec<Vec<f64>>>> = std::thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for chunk in raw_cols.chunks(chunk_size) {
-                handles.push(scope.spawn(move || -> Result<Vec<Vec<f64>>> {
-                    let mut local = Vec::with_capacity(chunk.len());
-                    for col in chunk {
-                        let (wc, _, _, _, _) =
-                            calibrate_weights(col, x_mat, k, totals, q_weights, method, opts)?;
-                        local.push(wc);
-                    }
-                    Ok(local)
-                }));
-            }
-            let mut out = Vec::with_capacity(handles.len());
-            for h in handles {
-                match h.join() {
-                    Ok(r) => out.push(r),
-                    Err(_) => out.push(Err(SurveyError::NumericalFailure(
-                        "replicate calibration thread aborted".to_string(),
-                    ))),
+    let chunk_size = n_reps.div_ceil(n_threads);
+    let cal_cols = std::thread::scope(|scope| -> Result<Vec<Vec<f64>>> {
+        let mut handles = Vec::new();
+        for start in (0..n_reps).step_by(chunk_size) {
+            handles.push(scope.spawn(move || -> Result<Vec<Vec<f64>>> {
+                let mut raw = vec![0.; rep_design.len()];
+                let mut scratch = Vec::new();
+                let mut local = Vec::with_capacity(chunk_size);
+                for r in start..(start + chunk_size).min(n_reps) {
+                    rep_design.fill_with_scratch(r, &mut raw, &mut scratch)?;
+                    local.push(
+                        calibrate_weights(&raw, x_mat, k, totals, q_weights, method, opts)?.0,
+                    );
                 }
-            }
-            out
-        });
-        let mut flat = Vec::with_capacity(n_reps);
-        for c in chunks {
-            flat.extend(c?);
+                Ok(local)
+            }));
         }
-        flat
-    };
+        let mut out = Vec::with_capacity(n_reps);
+        for h in handles {
+            out.extend(h.join().map_err(|_| {
+                SurveyError::NumericalFailure("replicate calibration thread aborted".into())
+            })??);
+        }
+        Ok(out)
+    })?;
 
-    ReplicateDesign::from_explicit(
+    let calibrated = ReplicateDesign::from_explicit(
         w_cal,
         cal_cols,
         rep_design.scale(),
         Some(rep_design.rscales().to_vec()),
         rep_design.mse(),
         Some(rep_design.degf()),
-    )
+    )?;
+    match rep_design.domain() {
+        Some(mask) => calibrated.subpop(mask.to_vec()),
+        None => Ok(calibrated),
+    }
 }

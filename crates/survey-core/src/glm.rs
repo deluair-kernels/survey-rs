@@ -5,10 +5,11 @@ use crate::design::SurveyDesign;
 use crate::error::{Result, SurveyError};
 use crate::estimators::DesignRef;
 use crate::math::{
-    chi2_sf, f_sf, generalized_eigen_spd, lu_inverse, lu_solve, norm_cdf, norm_pdf, norm_ppf,
-    sandwich_aba_t, sym_pinv, t_ppf, xt_w_x,
+    chi2_sf, f_sf, generalized_eigen_spd, norm_cdf, norm_pdf, norm_ppf, sym_pinv, t_ppf,
 };
+use crate::qr::Qr;
 use crate::replicate::ReplicateDesign;
+use crate::GlmVce;
 
 /// GLM exponential-dispersion / quasi-likelihood family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +120,8 @@ impl GlmLink {
 /// Options for `svyglm`.
 #[derive(Debug, Clone)]
 pub struct SvyGlmOptions {
+    /// Covariance estimator.
+    pub vce: GlmVce,
     /// Exponential/quasi-likelihood family.
     pub family: GlmFamily,
     /// Optional link override (`None` selects family's canonical link).
@@ -134,6 +137,7 @@ pub struct SvyGlmOptions {
 impl Default for SvyGlmOptions {
     fn default() -> Self {
         Self {
+            vce: GlmVce::Design,
             family: GlmFamily::Gaussian,
             link: None,
             max_iter: 100,
@@ -152,6 +156,8 @@ pub struct SvyGlmFit {
     pub link: GlmLink,
     /// Coefficient names.
     pub coef_names: Vec<String>,
+    /// Column names excluded by the initial pivoted QR decomposition.
+    pub omitted: Vec<String>,
     /// Estimated regression coefficients `beta_hat`.
     pub coefficients: Vec<f64>,
     /// Survey-robust standard errors.
@@ -263,7 +269,12 @@ pub fn svyglm(
         None => vec![true; n],
     };
     let n_active = active_mask.iter().filter(|&&b| b).count();
-    if n_active <= p {
+    if opts.max_iter == 0 || !opts.tol.is_finite() || opts.tol <= 0. {
+        return Err(SurveyError::InvalidSpec(
+            "invalid IRLS tolerance or iteration limit".into(),
+        ));
+    }
+    if n_active == 0 {
         return Err(SurveyError::EmptyData(format!(
             "active domain size ({n_active}) must exceed number of parameters ({p})"
         )));
@@ -336,6 +347,33 @@ pub fn svyglm(
         })
         .collect();
 
+    let mut qr = Qr::new(n, p);
+    qr.factor(x, &norm_weights, y)?;
+    if qr.rank == 0 || qr.rank >= n_active {
+        return Err(SurveyError::InvalidSpec(format!(
+            "QR rank {} requires positive residual degrees of freedom and at least one predictor",
+            qr.rank
+        )));
+    }
+    if qr.rank < p {
+        let mut keep = qr.order[..qr.rank].to_vec();
+        keep.sort_unstable();
+        let mut reduced = Vec::with_capacity(n * keep.len());
+        for row in x.chunks_exact(p) {
+            reduced.extend(keep.iter().map(|&j| row[j]));
+        }
+        let names = keep
+            .iter()
+            .map(|&j| coef_names[j].clone())
+            .collect::<Vec<_>>();
+        let mut fit = svyglm(design, y, &reduced, n, keep.len(), &names, opts)?;
+        fit.omitted = qr.order[qr.rank..]
+            .iter()
+            .map(|&j| coef_names[j].clone())
+            .collect();
+        return Ok(fit);
+    }
+
     let fit_res = fit_weighted_irls(
         y,
         x,
@@ -365,9 +403,16 @@ pub fn svyglm(
         }
     }
 
-    let xtwx = xt_w_x(x, n, p, &fit_res.irls_weights)?;
-    let naive_cov_unscaled = lu_inverse(&xtwx, p)?;
+    qr.factor(x, &fit_res.irls_weights, y)?;
+    let naive_cov_unscaled = qr.bread()?;
+    drop(qr);
 
+    let mut degf = degf;
+    if matches!(design, DesignRef::Replicate(..)) && opts.vce != GlmVce::Design {
+        return Err(SurveyError::InvalidSpec(
+            "alternative VCE cannot be combined with replication".into(),
+        ));
+    }
     let vcov = match design {
         DesignRef::Taylor(d) => {
             // Influence vector per row:
@@ -389,8 +434,18 @@ pub fn svyglm(
                     s_row[j] = factor * x_row[j];
                 }
             }
-            let meat = d.taylor_variance(&scores, p)?;
-            sandwich_aba_t(&naive_cov_unscaled, p, p, &meat)?
+            let (v, df) = crate::robust::covariance(
+                opts.vce,
+                d,
+                x,
+                &fit_res.irls_weights,
+                &scores,
+                &naive_cov_unscaled,
+                p,
+                n_active,
+            )?;
+            degf = df;
+            v
         }
         DesignRef::Replicate(rep, threads) => rep.variance_with(&fit_res.beta, threads, |rw| {
             let mut sw = 0.0;
@@ -421,6 +476,11 @@ pub fn svyglm(
         })?,
     };
 
+    if vcov.iter().chain(&fit_res.beta).any(|v| !v.is_finite()) {
+        return Err(SurveyError::NumericalFailure(
+            "non-finite GLM coefficients or covariance".into(),
+        ));
+    }
     let df_residual = n_active - p;
     let mut pearson_chi2 = 0.0;
     for i in 0..n {
@@ -456,6 +516,7 @@ pub fn svyglm(
         family: opts.family,
         link,
         coef_names: coef_names.to_vec(),
+        omitted: Vec::new(),
         coefficients: fit_res.beta,
         std_errors,
         vcov,
@@ -737,74 +798,24 @@ fn fit_weighted_irls(
     let mut cand_beta = vec![0.0; p];
     let mut cand_eta = vec![0.0; n];
     let mut cand_mu = vec![0.0; n];
-    let mut xtwx = vec![0.0; p * p];
-    let mut xtwz = vec![0.0; p];
-    let mut dev = prev_dev;
-    let mut iters = 0usize;
+    let mut qr = Qr::new(n, p);
+    let mut working = vec![0.; n];
+    let mut beta_new = vec![0.; p];
     let is_canonical_logit =
         matches!(family, GlmFamily::Binomial | GlmFamily::Quasibinomial) && link == GlmLink::Logit;
 
     for it in 1..=max_iter {
-        xtwx.fill(0.0);
-        xtwz.fill(0.0);
-        if is_canonical_logit {
-            for i in 0..n {
-                if (!all_active && !active_mask[i]) || w[i] == 0.0 {
-                    irls_w[i] = 0.0;
-                    continue;
-                }
-                let mui = mu[i];
-                let v_mu = (mui * (1.0 - mui)).max(1e-12);
-                let wi = w[i] * v_mu;
-                let wz = wi * eta[i] + w[i] * (y[i] - mui);
-                irls_w[i] = wi;
-                let row = &x[i * p..(i + 1) * p];
-                for a in 0..p {
-                    xtwz[a] += row[a] * wz;
-                    let wa = wi * row[a];
-                    for b in a..p {
-                        xtwx[a * p + b] += wa * row[b];
-                    }
-                }
+        for i in 0..n {
+            if !active_mask[i] || w[i] == 0. {
+                continue;
             }
-        } else {
-            for i in 0..n {
-                if (!all_active && !active_mask[i]) || w[i] == 0.0 {
-                    irls_w[i] = 0.0;
-                    continue;
-                }
-                let mui = mu[i];
-                let v_mu = variance_fn(family, mui).max(1e-12);
-                let gp = link_deriv(link, mui);
-                let wi = w[i] / (v_mu * gp * gp).max(1e-14);
-                let zi = eta[i] + (y[i] - mui) * gp;
-                irls_w[i] = wi;
-                let row = &x[i * p..(i + 1) * p];
-                let wz = wi * zi;
-                for a in 0..p {
-                    xtwz[a] += row[a] * wz;
-                    let wa = wi * row[a];
-                    for b in a..p {
-                        xtwx[a * p + b] += wa * row[b];
-                    }
-                }
-            }
+            let v_mu = variance_fn(family, mu[i]).max(1e-12);
+            let gp = link_deriv(link, mu[i]);
+            irls_w[i] = w[i] / (v_mu * gp * gp).max(1e-14);
+            working[i] = eta[i] + (y[i] - mu[i]) * gp;
         }
-        for a in 0..p {
-            for b in 0..a {
-                xtwx[a * p + b] = xtwx[b * p + a];
-            }
-        }
-
-        let beta_new = lu_solve(&xtwx, p, &xtwz)?;
-
-        // Quick parameter-convergence check before step-halving when warm-started
-        let mut max_db_full = 0.0f64;
-        for j in 0..p {
-            let denom = beta[j].abs().max(1.0);
-            max_db_full = max_db_full.max((beta_new[j] - beta[j]).abs() / denom);
-        }
-
+        qr.factor(x, &irls_w, &working)?;
+        qr.solve(&mut beta_new)?;
         let mut step_alpha = 1.0;
         let mut accepted = false;
         while step_alpha >= 1e-4 {
@@ -882,12 +893,13 @@ fn fit_weighted_irls(
                 beta.copy_from_slice(&cand_beta);
                 std::mem::swap(&mut eta, &mut cand_eta);
                 std::mem::swap(&mut mu, &mut cand_mu);
-                dev = cand_dev;
+                let dev = cand_dev;
                 accepted = true;
-                iters = it;
-                if (it > 1 || beta_init.is_some())
-                    && (prev_dev - dev).abs() / (dev.abs().max(1.0)) < tol
-                    && max_db < tol
+
+                if (family == GlmFamily::Gaussian && link == GlmLink::Identity)
+                    || (it > 1 || beta_init.is_some())
+                        && (prev_dev - dev).abs() / (dev.abs().max(1.0)) < tol
+                        && max_db < tol
                 {
                     for i in 0..n {
                         if (!all_active && !active_mask[i]) || w[i] == 0.0 {
@@ -903,7 +915,7 @@ fn fit_weighted_irls(
                         mu,
                         irls_weights: irls_w,
                         deviance: dev,
-                        iterations: iters,
+                        iterations: it,
                     });
                 }
                 prev_dev = dev;
@@ -912,44 +924,14 @@ fn fit_weighted_irls(
             step_alpha *= 0.5;
         }
         if !accepted {
-            if max_db_full < tol {
-                break;
-            }
-            break;
-        }
-        if matches!(family, GlmFamily::Gaussian) && link == GlmLink::Identity {
-            for i in 0..n {
-                if all_active || active_mask[i] {
-                    irls_w[i] = w[i];
-                }
-            }
-            return Ok(IrlsOutput {
-                beta,
-                mu,
-                irls_weights: irls_w,
-                deviance: dev,
-                iterations: iters,
-            });
+            return Err(SurveyError::ConvergenceFailure(format!(
+                "IRLS line search failed at iteration {it}"
+            )));
         }
     }
-
-    for i in 0..n {
-        if (!all_active && !active_mask[i]) || w[i] == 0.0 {
-            irls_w[i] = 0.0;
-            continue;
-        }
-        let v_mu = variance_fn(family, mu[i]).max(1e-12);
-        let gp = link_deriv(link, mu[i]);
-        irls_w[i] = w[i] / (v_mu * gp * gp).max(1e-14);
-    }
-
-    Ok(IrlsOutput {
-        beta,
-        mu,
-        irls_weights: irls_w,
-        deviance: dev,
-        iterations: iters,
-    })
+    Err(SurveyError::ConvergenceFailure(format!(
+        "IRLS exceeded {max_iter} iterations"
+    )))
 }
 
 fn validate_family_link(family: GlmFamily, link: GlmLink) -> Result<()> {

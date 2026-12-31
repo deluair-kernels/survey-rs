@@ -1,0 +1,8 @@
+suppressPackageStartupMessages(library(survey))
+d <- read.csv("input.csv")
+s <- svydesign(ids=~psu, strata=~h, weights=~w, data=d, nest=TRUE)
+start <- Sys.time()
+fit <- svymean(~y, s)
+out <- c(coef(fit), SE(fit))
+elapsed <- as.numeric(difftime(Sys.time(), start, units="secs"))
+cat(sprintf("%.17g %.17g %.17g\n", elapsed * 1000, out[1], out[2]))

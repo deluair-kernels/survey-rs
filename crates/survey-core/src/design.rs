@@ -2,7 +2,7 @@
 //! (Lumley 2004/2010 `svydesign`, `svyrecvar`, `subpop`, FPC, and lonely-PSU adjustments).
 
 use crate::error::{Result, SurveyError};
-use crate::math::xt_w_x;
+use crate::qr::Qr;
 use std::collections::{BTreeMap, HashMap};
 
 /// Adjustment policy when a stratum at any stage contains only a single PSU (`n_h == 1`).
@@ -321,6 +321,16 @@ impl SurveyDesign {
         &self.compiled_stages[0].stratum_fpc
     }
 
+    pub(crate) fn stage_indices(&self, stage: usize) -> (&[usize], &[usize], &[f64], usize) {
+        let st = &self.compiled_stages[stage];
+        (
+            &st.strata_ids,
+            &st.cluster_ids,
+            &st.stratum_fpc,
+            st.n_clusters,
+        )
+    }
+
     /// Applies any stored calibration/post-stratification projections to row-major
     /// observation-level influence matrix `u` (`n x p`, already weighted by `w_i`).
     fn apply_projections(&self, u: &[f64], p: usize) -> Result<Vec<f64>> {
@@ -429,9 +439,65 @@ impl SurveyDesign {
         if p == 0 {
             return Ok(Vec::new());
         }
-        let u_proj = self.apply_projections(u, p)?;
+        let projected;
+        let u_proj = if self.projections.is_empty() {
+            u
+        } else {
+            projected = self.apply_projections(u, p)?;
+            &projected
+        };
+        let first = &self.compiled_stages[0];
+        if self.compiled_stages.len() == 1
+            && !matches!(self.lonely_psu, LonelyPsu::Average | LonelyPsu::Adjust)
+        {
+            // IDs are dense and nested. Accumulate directly, avoiding one
+            // tree node and at least two vector allocations per PSU.
+            let mut totals = vec![0.; first.n_clusters * p];
+            let mut means = vec![0.; first.n_strata * p];
+            let mut counts = vec![0usize; first.n_strata];
+            let mut strata = vec![usize::MAX; first.n_clusters];
+            for (i, row) in u_proj.chunks_exact(p).enumerate() {
+                let id = first.cluster_ids[i];
+                let h = first.strata_ids[i];
+                if strata[id] == usize::MAX {
+                    counts[h] += 1;
+                    strata[id] = h;
+                }
+                for j in 0..p {
+                    totals[id * p + j] += row[j];
+                    means[h * p + j] += row[j];
+                }
+            }
+            for (h, mean) in means.chunks_exact_mut(p).enumerate() {
+                for v in mean {
+                    *v /= counts[h] as f64;
+                }
+            }
+            let mut result = vec![0.; p * p];
+            for (row, h) in totals.chunks_exact_mut(p).zip(strata) {
+                let m = counts[h] as f64;
+                if m <= 1. {
+                    continue;
+                }
+                let scale = (1. - first.stratum_fpc[h]) * m / (m - 1.);
+                for j in 0..p {
+                    row[j] -= means[h * p + j];
+                }
+                for a in 0..p {
+                    for b in a..p {
+                        result[a * p + b] += row[a] * row[b] * scale;
+                    }
+                }
+            }
+            for a in 0..p {
+                for b in 0..a {
+                    result[a * p + b] = result[b * p + a];
+                }
+            }
+            return Ok(result);
+        }
         let obs_indices: Vec<usize> = (0..self.n).collect();
-        self.recvar_stage(0, &obs_indices, &u_proj, p)
+        self.recvar_stage(0, &obs_indices, u_proj, p)
     }
 
     fn recvar_stage(
@@ -594,8 +660,9 @@ impl SurveyDesign {
         metric_weights: Vec<f64>,
     ) -> Result<CalibrationProjection> {
         let n = metric_weights.len();
-        let ztz = xt_w_x(&z_mat, n, k, &metric_weights)?;
-        let ztz_inv = crate::math::lu_inverse(&ztz, k)?;
+        let mut qr = Qr::new(n, k);
+        qr.factor(&z_mat, &metric_weights, &vec![0.; n])?;
+        let ztz_inv = qr.bread()?;
         Ok(CalibrationProjection::LinearProjection {
             z_mat,
             k,

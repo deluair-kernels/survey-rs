@@ -217,7 +217,9 @@ fn svy_mean_or_total(
             d.taylor_variance(&u, p)?
         }
         DesignRef::Replicate(rep, threads) => {
-            if let Some((obs_to_psu, n_psu, psu_mults)) = rep.psu_table() {
+            if let Some(cov) = rep.jackknife_cov(cols, &estimates, sum_w, is_total) {
+                cov?
+            } else if let Some((obs_to_psu, n_psu, psu_mults)) = rep.psu_table() {
                 // Fast O(N) pre-aggregation into PSU totals!
                 let mut psu_w = vec![0.0; n_psu];
                 let mut psu_wy = vec![0.0; n_psu * p];
@@ -695,10 +697,7 @@ pub fn svyquantile(
 
     // Helper: compute F_hat(q) and se(F_hat(q)) for a threshold `q`.
     let cdf_and_se = |q: f64| -> Result<(f64, f64)> {
-        let ind: Vec<f64> = y
-            .iter()
-            .map(|&v| if v <= q + 1e-15 { 1.0 } else { 0.0 })
-            .collect();
+        let ind: Vec<f64> = y.iter().map(|&v| if v <= q { 1.0 } else { 0.0 }).collect();
         let res = svymean(design, &[ind.as_slice()], &["cdf".to_string()], level)?;
         Ok((res.estimates[0], res.std_errors[0]))
     };
@@ -716,61 +715,16 @@ pub fn svyquantile(
                 (invert_cdf(p_lo), invert_cdf(p_hi))
             }
             QuantileMethod::Exact => {
-                // Find index of `est` in `u_vals`
-                let est_idx = u_vals
-                    .iter()
-                    .position(|&v| (v - est).abs() <= 1e-15)
-                    .unwrap_or(0);
-
-                // Binary search on [0..=est_idx] for smallest index `l` where
-                // (F_hat(u[l]) - p) / se >= -t_crit (or F_hat(u[l]) >= p).
-                let mut lo = 0usize;
-                let mut hi = est_idx;
-                let mut best_lo = est_idx;
-                while lo <= hi {
-                    let mid = lo + (hi - lo) / 2;
-                    let (fh, se) = cdf_and_se(u_vals[mid])?;
-                    let accepted = if se <= 1e-15 {
-                        (fh - p).abs() <= 1e-12
-                    } else {
-                        ((fh - p) / se).abs() <= t_crit
-                    };
-                    if accepted || fh >= p {
-                        best_lo = mid;
-                        if mid == 0 {
-                            break;
-                        }
-                        hi = mid - 1;
-                    } else {
-                        lo = mid + 1;
+                // A PSU can cross a threshold en bloc. The design SE need
+                // not be monotone, so search the entire discrete support.
+                let mut bounds = (est, est);
+                for &q in &u_vals {
+                    let (fh, se) = cdf_and_se(q)?;
+                    if (fh - p).abs() <= t_crit * se {
+                        bounds = (bounds.0.min(q), bounds.1.max(q));
                     }
                 }
-
-                // Binary search on [est_idx..u_vals.len()] for largest index `r` where
-                // (F_hat(u[r]) - p) / se <= t_crit (or F_hat(u[r]) <= p).
-                let mut lo_r = est_idx;
-                let mut hi_r = u_vals.len() - 1;
-                let mut best_hi = est_idx;
-                while lo_r <= hi_r {
-                    let mid = lo_r + (hi_r - lo_r) / 2;
-                    let (fh, se) = cdf_and_se(u_vals[mid])?;
-                    let accepted = if se <= 1e-15 {
-                        (fh - p).abs() <= 1e-12
-                    } else {
-                        ((fh - p) / se).abs() <= t_crit
-                    };
-                    if accepted || fh <= p {
-                        best_hi = mid;
-                        lo_r = mid + 1;
-                    } else {
-                        if mid == 0 {
-                            break;
-                        }
-                        hi_r = mid - 1;
-                    }
-                }
-
-                (u_vals[best_lo], u_vals[best_hi])
+                bounds
             }
         };
         let std_error = ((ci_high - ci_low) / (2.0 * t_crit)).max(0.0);

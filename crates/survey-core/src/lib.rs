@@ -15,6 +15,8 @@ pub mod design;
 pub mod error;
 pub mod estimators;
 pub mod glm;
+pub mod grouped;
+pub use grouped::GroupedMean;
 pub mod json;
 pub mod math;
 pub mod olr;
@@ -38,3 +40,7 @@ pub use glm::{
 pub use json::JsonValue;
 pub use olr::{svyolr, OlrLink, SvyOlrFit, SvyOlrOptions};
 pub use replicate::{ReplicateDesign, ReplicateMethod};
+
+mod qr;
+mod robust;
+pub use robust::GlmVce;
