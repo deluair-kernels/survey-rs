@@ -693,3 +693,153 @@ fn test_malformed_and_degenerate_inputs() {
         Err(SurveyError::InvalidSpec(_))
     ));
 }
+
+#[test]
+fn test_svyratio_rejects_non_finite_inputs() {
+    let d = SurveyDesign::new(vec![1.0, 2.0, 1.5, 2.5], vec![], true, LonelyPsu::Certainty)
+        .expect("design");
+    let good = [1.0, 2.0, 3.0, 4.0];
+    for bad_val in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let bad = [1.0, bad_val, 3.0, 4.0];
+        assert!(matches!(
+            svyratio(
+                DesignRef::Taylor(&d),
+                &[&bad],
+                &[&good],
+                &["bad/good".to_string()],
+                0.95
+            ),
+            Err(SurveyError::NumericalFailure(_))
+        ));
+        assert!(matches!(
+            svyratio(
+                DesignRef::Taylor(&d),
+                &[&good],
+                &[&bad],
+                &["good/bad".to_string()],
+                0.95
+            ),
+            Err(SurveyError::NumericalFailure(_))
+        ));
+    }
+}
+
+#[test]
+fn test_svycoxph_zero_weight_tied_events_efron_and_breslow_parity() {
+    // 2 strata x 2 PSUs/stratum, 4 obs/PSU = 16 obs, with heavy ties across PSUs.
+    // Under JKn and BRR, dropped PSUs receive rw[i] == 0.0.
+    // Verify replicate VCE matches manually omitting zero-weight rows on every replicate
+    // for both Efron and Breslow ties, with and without delayed entry!
+    let strata = vec![
+        "S1", "S1", "S1", "S1", "S1", "S1", "S1", "S1", "S2", "S2", "S2", "S2", "S2", "S2", "S2",
+        "S2",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect::<Vec<_>>();
+    let psu = vec![
+        "P1", "P1", "P1", "P1", "P2", "P2", "P2", "P2", "P1", "P1", "P1", "P1", "P2", "P2", "P2",
+        "P2",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect::<Vec<_>>();
+    let w = vec![
+        1.5, 2.0, 1.2, 1.8, 2.1, 1.4, 1.9, 1.6, 1.3, 2.2, 1.7, 1.5, 2.0, 1.1, 1.6, 2.3,
+    ];
+    // Tied event times across P1 and P2 in both strata
+    let time = vec![
+        2.0, 2.0, 4.0, 6.0, 2.0, 4.0, 4.0, 7.0, 2.0, 3.0, 6.0, 8.0, 3.0, 4.0, 6.0, 9.0,
+    ];
+    let entry = vec![
+        0.5, 0.2, 0.8, 1.0, 0.4, 0.5, 1.0, 0.2, 0.3, 0.7, 0.5, 1.2, 0.1, 0.9, 0.4, 0.6,
+    ];
+    let event = vec![
+        true, true, false, true, true, true, true, false, true, true, true, false, true, false,
+        true, true,
+    ];
+    let x = vec![
+        -1.2, 0.5, 0.8, -0.3, 0.4, -0.9, 1.1, 0.2, -0.7, 1.3, 0.1, -0.5, 0.9, -1.1, 0.6, 1.5,
+    ];
+    let names = vec!["x".to_string()];
+
+    let design = SurveyDesign::new(
+        w,
+        vec![StageSpec {
+            clusters: Some(psu),
+            strata: Some(strata),
+            fpc: None,
+        }],
+        true,
+        LonelyPsu::Certainty,
+    )
+    .expect("design");
+
+    for method in [ReplicateMethod::Jkn, ReplicateMethod::Brr] {
+        let rep = ReplicateDesign::from_design(&design, method, true).expect("rep");
+        let rep_cols = rep.to_explicit_columns().expect("cols");
+
+        for ties in [CoxTies::Efron, CoxTies::Breslow] {
+            for use_entry in [false, true] {
+                let ent_opt = if use_entry {
+                    Some(entry.as_slice())
+                } else {
+                    None
+                };
+                let opts = SvyCoxphOptions {
+                    ties,
+                    ..SvyCoxphOptions::default()
+                };
+                let fit_rep = svycoxph(
+                    DesignRef::Replicate(&rep, Some(1)),
+                    &time,
+                    &event,
+                    ent_opt,
+                    &x,
+                    16,
+                    1,
+                    &names,
+                    &opts,
+                )
+                .expect("fit_rep");
+
+                // Manually fit each replicate with zero-weight rows omitted
+                let mut manual_var = 0.0;
+                for (r, col) in rep_cols.iter().enumerate() {
+                    let keep: Vec<usize> = (0..16).filter(|&i| col[i] > 0.0).collect();
+                    let kw: Vec<f64> = keep.iter().map(|&i| col[i]).collect();
+                    let kt: Vec<f64> = keep.iter().map(|&i| time[i]).collect();
+                    let ke: Vec<bool> = keep.iter().map(|&i| event[i]).collect();
+                    let kent: Vec<f64> = keep.iter().map(|&i| entry[i]).collect();
+                    let kx: Vec<f64> = keep.iter().map(|&i| x[i]).collect();
+                    let kd = SurveyDesign::new(kw, vec![], true, LonelyPsu::Certainty).expect("kd");
+                    let kfit = svycoxph(
+                        DesignRef::Taylor(&kd),
+                        &kt,
+                        &ke,
+                        if use_entry {
+                            Some(kent.as_slice())
+                        } else {
+                            None
+                        },
+                        &kx,
+                        keep.len(),
+                        1,
+                        &names,
+                        &opts,
+                    )
+                    .expect("kfit");
+                    let diff = kfit.coefficients[0] - fit_rep.coefficients[0];
+                    manual_var += rep.scale() * rep.rscales()[r] * diff * diff;
+                }
+                let manual_se = manual_var.sqrt();
+                assert!(
+                    (fit_rep.std_errors[0] - manual_se).abs() < 1e-11,
+                    "method={method:?} ties={ties:?} entry={use_entry}: rep_se={} manual_se={}",
+                    fit_rep.std_errors[0],
+                    manual_se
+                );
+            }
+        }
+    }
+}

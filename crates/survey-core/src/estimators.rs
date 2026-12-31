@@ -494,6 +494,20 @@ pub fn svyratio(
                 names[j]
             )));
         }
+        for (i, (&yv, &xv)) in numerators[j].iter().zip(denominators[j].iter()).enumerate() {
+            if !yv.is_finite() {
+                return Err(SurveyError::NumericalFailure(format!(
+                    "non-finite numerator value in ratio '{}' at row {i}",
+                    names[j]
+                )));
+            }
+            if !xv.is_finite() {
+                return Err(SurveyError::NumericalFailure(format!(
+                    "non-finite denominator value in ratio '{}' at row {i}",
+                    names[j]
+                )));
+            }
+        }
     }
 
     let mut sum_y = vec![0.0; k];

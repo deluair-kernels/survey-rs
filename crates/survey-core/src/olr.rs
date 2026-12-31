@@ -522,12 +522,13 @@ fn fit_olr_mle(
             sy += s_vec[i] * y_vec[i];
         }
         let step_inf = s_vec.iter().fold(0.0f64, |acc, &v| acc.max(v.abs()));
+        let df_abs = (fx - next_fx).abs();
         theta = next_theta;
         fx = next_fx;
         gx = next_gx;
         iters = it;
 
-        if step_inf < tol * 1e-1 && (fx - next_fx).abs() < tol * 1e-2 {
+        if step_inf < tol * 1e-1 && df_abs < tol * 1e-2 {
             // Also check gradient
             let g_inf2 = gx.iter().fold(0.0f64, |acc, &v| acc.max(v.abs()));
             if g_inf2 < tol * 10.0 {

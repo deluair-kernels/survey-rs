@@ -485,7 +485,7 @@ fn eval_cox_ll_grad_info(
                         s2[a * p + b] += wr * row[a] * row[b];
                     }
                 }
-                if event[i] {
+                if event[i] && w[i] > 0.0 {
                     d_count += 1;
                     w_ev += w[i];
                     d0 += wr;
@@ -558,7 +558,7 @@ fn eval_cox_ll_grad_info(
             let mut w_ev = 0.0;
             let mut d_count = 0usize;
             for &i in grp {
-                if event[i] {
+                if event[i] && w[i] > 0.0 {
                     d_count += 1;
                     w_ev += w[i];
                     let wr = w[i] * r_vals[i];
@@ -694,7 +694,7 @@ fn compute_cox_score_residuals(
                 for a in 0..p {
                     s1[a] += wr * row[a];
                 }
-                if event[i] {
+                if event[i] && w[i] > 0.0 {
                     d_count += 1;
                     w_ev += w[i];
                     d0 += wr;
@@ -748,7 +748,7 @@ fn compute_cox_score_residuals(
                         let row = &x[i * p..(i + 1) * p];
                         let out = &mut scores[i * p..(i + 1) * p];
                         for a in 0..p {
-                            let ev_part = if event[i] {
+                            let ev_part = if event[i] && w[i] > 0.0 {
                                 w[i] * (row[a] - s1_m[a] / s0_m)
                             } else {
                                 0.0
@@ -786,7 +786,7 @@ fn compute_cox_score_residuals(
                         let wr = w[i] * r_vals[i];
                         let row = &x[i * p..(i + 1) * p];
                         let out = &mut scores[i * p..(i + 1) * p];
-                        if event[i] {
+                        if event[i] && w[i] > 0.0 {
                             let h0 = cum_dh0 + blk_dh0_fail;
                             for a in 0..p {
                                 let h1 = cum_dh1[a] + blk_dh1_fail[a];
@@ -817,7 +817,7 @@ fn compute_cox_score_residuals(
             let mut d0 = 0.0;
             let mut d1 = vec![0.0; p];
             for &i in grp {
-                if event[i] {
+                if event[i] && w[i] > 0.0 {
                     d_count += 1;
                     w_ev += w[i];
                     let wr = w[i] * r_vals[i];
@@ -850,7 +850,7 @@ fn compute_cox_score_residuals(
                         if entry[k] < *tm && time[k] >= *tm {
                             let wr = w[k] * r_vals[k];
                             let row = &x[k * p..(k + 1) * p];
-                            let is_ev = (time[k] - *tm).abs() <= 1e-14 && event[k];
+                            let is_ev = (time[k] - *tm).abs() <= 1e-14 && event[k] && w[k] > 0.0;
                             let out = &mut scores[k * p..(k + 1) * p];
                             for a in 0..p {
                                 let xbar = s1[a] / s0;
@@ -872,7 +872,8 @@ fn compute_cox_score_residuals(
                             if entry[k] < *tm && time[k] >= *tm {
                                 let wr = w[k] * r_vals[k];
                                 let row = &x[k * p..(k + 1) * p];
-                                let is_ev = (time[k] - *tm).abs() <= 1e-14 && event[k];
+                                let is_ev =
+                                    (time[k] - *tm).abs() <= 1e-14 && event[k] && w[k] > 0.0;
                                 let out = &mut scores[k * p..(k + 1) * p];
                                 let risk_mult = if is_ev { 1.0 - alpha } else { 1.0 };
                                 for a in 0..p {
